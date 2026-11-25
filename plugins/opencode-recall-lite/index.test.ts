@@ -1,26 +1,323 @@
+import { Database } from "bun:sqlite"
 import { describe, expect, test } from "bun:test"
 import plugin from "./index.ts"
-import { buildTextDoc, recall, recallGet, score, terms, validateRecallArgs } from "./lib.ts"
-import { applyEvent, boundedJson, listSessions, messageText, sessionFromInfo } from "./session-index.ts"
-import { makeMockCtx, sessionInfo } from "./mock-ctx.ts"
+import {
+  applySession,
+  clearLegacy,
+  deleteSession,
+  ftsQuery,
+  handleEvent,
+  indexRows,
+  MAX_ROW_BYTES,
+  openIndex,
+  recall,
+  recallGet,
+  validateRecallArgs,
+} from "./lib.ts"
+import { applyEvent, boundedJson, listSessions, sessionFromInfo, type SessionRecord } from "./session-index.ts"
+import { makeMockCtx, scratchIndex, sessionInfo } from "./mock-ctx.ts"
 
-const userMessage = (text: string) => ({ type: "user", text, time: { created: { epochMillis: 1 } } })
-const assistantMessage = (text: string, tool?: string) => ({
+let ids = 0
+const user = (text: string, id = `msg_${++ids}`) => ({ id, type: "user", text, time: { created: { epochMillis: 1 } } })
+const assistant = (text: string, extra: Record<string, unknown> = {}, id = `msg_${++ids}`) => ({
+  id,
   type: "assistant",
-  content: [{ type: "text", text }, ...(tool ? [{ type: "tool", name: tool, state: { status: "completed" } }] : [])],
-  time: { created: { epochMillis: 2 } },
+  content: [{ type: "text", text }, { type: "tool", name: "shell", state: { status: "completed", input: { command: "ls" } } }],
+  time: { created: { epochMillis: 2 }, completed: { epochMillis: 3 } },
+  ...extra,
+})
+const compress = (entries: Array<{ summary: string }>, topic?: string, status = "completed") => ({
+  id: `msg_${++ids}`,
+  type: "assistant",
+  content: [{ type: "tool", name: "compress", state: { status, input: { ...(topic ? { topic } : {}), content: entries } } }],
+  time: { created: 4, completed: 5 },
+})
+const compaction = (summary: string, status = "completed") => ({ id: `msg_${++ids}`, type: "compaction", status, summary, time: { created: 6 } })
+const record = (id: string, extra: Partial<SessionRecord> = {}): SessionRecord => ({
+  id,
+  title: `Session ${id}`,
+  projectID: "proj_a",
+  directory: "/tmp/project-a",
+  created: 1_700_000_000_000,
+  updated: 1_700_000_100_000,
+  ...extra,
+})
+const count = (db: Database, sql: string, ...params: any[]) => (db.query(sql).get(...params) as any).n as number
+const hitIDs = (db: Database, args: any) => JSON.parse(recall(db, args)).hits.map((hit: any) => hit.session_id)
+
+describe("indexRows", () => {
+  test("extracts each kind and ignores tools, reasoning and system notices", () => {
+    expect(indexRows(user("hello"))).toEqual([{ kind: "user", text: "hello" }])
+    expect(indexRows({ id: "m", type: "synthetic", text: "report" })).toEqual([{ kind: "synthetic", text: "report" }])
+    expect(indexRows(assistant("hi"))).toEqual([{ kind: "assistant", text: "hi" }])
+    expect(indexRows({ type: "system", text: "Instructions from AGENTS.md" })).toEqual([])
+    expect(indexRows({ type: "assistant", content: [{ type: "reasoning", text: "x" }, { type: "tool", name: "read", state: { status: "completed" } }] })).toEqual([])
+    expect(indexRows(compaction("the plan so far"))).toEqual([{ kind: "compaction", text: "the plan so far" }])
+    expect(indexRows(compaction("partial", "running"))).toEqual([])
+  })
+
+  test("compress summaries: multi-entry, no topic, not completed, malformed", () => {
+    expect(indexRows(compress([{ summary: "one" }, { summary: "two" }], "Topic"))).toEqual([
+      { kind: "summary", text: "Topic: one" },
+      { kind: "summary", text: "Topic: two" },
+    ])
+    expect(indexRows(compress([{ summary: "bare" }]))).toEqual([{ kind: "summary", text: "bare" }])
+    expect(indexRows(compress([{ summary: "later" }], "T", "running"))).toEqual([])
+    for (const bad of [null, 7, "x", {}, { type: "assistant", content: "x" }, { type: "assistant", content: [null, { type: "tool", name: "compress", state: { status: "completed", input: "oops" } }] }]) {
+      expect(indexRows(bad)).toEqual([])
+    }
+    expect(indexRows(compress([{ summary: 5 } as any, {} as any, { summary: "ok" }]))).toEqual([{ kind: "summary", text: "ok" }])
+  })
+
+  test("clips a row to 64 KiB", () => {
+    const [row] = indexRows(user("é".repeat(MAX_ROW_BYTES)))
+    expect(Buffer.byteLength(row.text)).toBeLessThanOrEqual(MAX_ROW_BYTES + 3)
+  })
+})
+
+describe("index updates", () => {
+  test("refresh is exact: repeats, same and stale snapshots add nothing", async () => {
+    const db = await openIndex(scratchIndex())
+    const messages = [user("alpha"), assistant("beta"), user("gamma")]
+    expect(applySession(db, record("ses_a"), messages)).toBe(3)
+    expect(applySession(db, record("ses_a"), messages)).toBe(0)
+    expect(applySession(db, record("ses_a"), messages.slice(0, 2))).toBe(0)
+    expect(count(db, "SELECT count(*) AS n FROM doc")).toBe(4)
+    expect(count(db, "SELECT n FROM sessions WHERE id = 'ses_a'")).toBe(3)
+  })
+
+  test("after a compaction the old rows stay and the new ones are added", async () => {
+    const db = await openIndex(scratchIndex())
+    const before = [user("prehistoric zebra detail"), assistant("ok"), user("more")]
+    applySession(db, record("ses_c"), before)
+    // context() now starts at the compaction and drops the messages it replaced.
+    applySession(db, record("ses_c"), [compaction("compacted summary text"), user("after compaction")])
+    expect(count(db, "SELECT count(*) AS n FROM doc WHERE rowid > 0")).toBe(6)
+    expect(hitIDs(db, { query: "zebra" })).toEqual(["ses_c"])
+    expect(JSON.parse(recall(db, { query: "compacted summary" })).hits[0].snippets[0]).toStartWith("[compaction]")
+  })
+
+  test("a late-completing compaction before seen messages is still indexed", async () => {
+    const db = await openIndex(scratchIndex())
+    const pending = compaction("not yet", "running")
+    const after = user("next message")
+    applySession(db, record("ses_l"), [pending, after])
+    applySession(db, record("ses_l"), [{ ...pending, status: "completed", summary: "finished late summary" }, after])
+    expect(hitIDs(db, { query: "finished late" })).toEqual(["ses_l"])
+  })
+
+  test("an incomplete final assistant message is skipped, then indexed once complete", async () => {
+    const db = await openIndex(scratchIndex())
+    const open = { ...assistant("half written words"), time: { created: 1 } }
+    applySession(db, record("ses_i"), [user("q"), open])
+    expect(hitIDs(db, { query: "half written" })).toEqual([])
+    applySession(db, record("ses_i"), [user("q"), { ...open, text: "", content: [{ type: "text", text: "half written words, done" }], time: { created: 1, completed: 2 } }])
+    expect(hitIDs(db, { query: "half written" })).toEqual(["ses_i"])
+  })
+
+  test("rename replaces the title row; delete removes the session's rows", async () => {
+    const db = await openIndex(scratchIndex())
+    applySession(db, record("ses_r", { title: "Old heading" }), [user("body")])
+    await handleEvent(db, {} as any, { type: "session.renamed", data: { sessionID: "ses_r", title: "Shiny heading" } })
+    expect(hitIDs(db, { query: "old" })).toEqual([])
+    expect(hitIDs(db, { query: "shiny" })).toEqual(["ses_r"])
+    expect(count(db, "SELECT count(*) AS n FROM doc WHERE kind = 'title'")).toBe(1)
+    applySession(db, record("ses_keep"), [user("body")])
+    deleteSession(db, "ses_r")
+    expect(count(db, "SELECT count(*) AS n FROM sessions")).toBe(1)
+    expect(count(db, "SELECT count(*) AS n FROM seen")).toBe(1)
+    expect(count(db, "SELECT count(*) AS n FROM doc")).toBe(2)
+  })
+})
+
+describe("recall", () => {
+  test("searches more than 2,000 sessions", async () => {
+    const db = await openIndex(scratchIndex())
+    db.transaction(() => {
+      for (let i = 0; i < 2100; i++) applySession(db, record(`ses_${i}`), [user(i === 0 ? "needle in the first" : `filler ${i}`, `m${i}`)])
+    })()
+    const result = JSON.parse(recall(db, { query: "needle" }))
+    expect(result.indexed_sessions).toBe(2100)
+    expect(result.hits.map((hit: any) => hit.session_id)).toEqual(["ses_0"])
+  })
+
+  test("a summary hit outranks an equal body hit", async () => {
+    const db = await openIndex(scratchIndex())
+    applySession(db, record("ses_body", { title: "x" }), [user("approved third-party connections")])
+    applySession(db, record("ses_sum", { title: "y" }), [compress([{ summary: "approved third-party connections" }])])
+    const hits = JSON.parse(recall(db, { query: "approved third-party" })).hits
+    expect(hits.map((hit: any) => hit.session_id)).toEqual(["ses_sum", "ses_body"])
+    expect(hits[0].snippets[0]).toStartWith("[summary]")
+  })
+
+  test("IDs, file names, session-ID and hash prefixes match", async () => {
+    const db = await openIndex(scratchIndex())
+    applySession(db, record("ses_k"), [user("Fixed ABC-123 in lib.ts for ses_0123abcd4567EXAMPLE0000 at 9fc9b212a0c4")])
+    applySession(db, record("ses_o"), [user("KAN 2000 and other text")])
+    for (const query of ["ABC-123", "lib.ts", "ses_0123a", "9fc9b2"]) expect(hitIDs(db, { query })[0]).toBe("ses_k")
+  })
+
+  test("FTS syntax in the query cannot raise an error", async () => {
+    const db = await openIndex(scratchIndex())
+    applySession(db, record("ses_q"), [user("plain words here")])
+    for (const query of ['"', 'a"b', "AND", "NOT plain", "*", "plain*", "(x", "x)", "-", "col:plain", "NEAR(a b)", "^plain", "''", "é"]) {
+      expect(() => recall(db, { query })).not.toThrow()
+    }
+    expect(hitIDs(db, { query: "NOT plain" })).toEqual(["ses_q"])
+    expect(ftsQuery('a "b" cd')).toBe('"""b"""* OR "cd" OR """b"" cd"')
+    expect(ftsQuery('the alerts with Slack')).toBe('"alerts"* OR "Slack"* OR "the alerts with Slack"')
+    expect(ftsQuery('the')).toBe('"the"*')
+  })
+
+  test("days, directory and project filters", async () => {
+    const db = await openIndex(scratchIndex())
+    const now = 1_800_000_000_000
+    applySession(db, record("ses_new", { updated: now - 86_400_000 }), [user("shared word")])
+    applySession(db, record("ses_old", { updated: now - 40 * 86_400_000, directory: "/other", projectID: "proj_b" }), [user("shared word")])
+    const ids = (args: any) => JSON.parse(recall(db, args, now)).hits.map((hit: any) => hit.session_id).sort()
+    expect(ids({ query: "shared" })).toEqual(["ses_new", "ses_old"])
+    expect(ids({ query: "shared", days: 30 })).toEqual(["ses_new"])
+    expect(ids({ query: "shared", directory: "/other" })).toEqual(["ses_old"])
+    expect(ids({ query: "shared", project: "proj_a" })).toEqual(["ses_new"])
+  })
+
+  test("validates arguments", () => {
+    expect(() => validateRecallArgs({})).toThrow("query")
+    expect(() => validateRecallArgs({ query: "a", limit: 99 })).toThrow("limit")
+    expect(validateRecallArgs({ query: " dkim " })).toMatchObject({ query: "dkim", limit: 8 })
+  })
+})
+
+describe("recall_get", () => {
+  const api = (sessions: Record<string, any>, messages: Record<string, any[]>) => ({
+    get: async ({ sessionID }: { sessionID: string }) => sessions[sessionID],
+    context: async ({ sessionID }: { sessionID: string }) => messages[sessionID] ?? [],
+  })
+
+  test("tail, query window, pre-compaction text and fallback", async () => {
+    const db = await openIndex(scratchIndex())
+    const early = Array.from({ length: 40 }, (_, i) => user(`early ${i} ${"pad ".repeat(40)}`))
+    const messages: Record<string, any[]> = { ses_g: [...early, user("the unicorn decision was made"), ...early.map((m) => ({ ...m, id: m.id + "b" }))] }
+    const sessions = { ses_g: sessionInfo("ses_g") }
+    await recallGet(db, api(sessions, messages), { session_id: "ses_g" })
+    // A compaction replaces everything in context(); the earlier rows stay in the index.
+    messages.ses_g = [compaction("summary of it all"), { ...assistant("newest reply"), time: { created: 1, completed: 2 } }]
+    const tail = JSON.parse(await recallGet(db, api(sessions, messages), { session_id: "ses_g", max_chars: 2000 }))
+    expect(tail.transcript.endsWith("[assistant] newest reply")).toBe(true)
+    expect(tail.transcript).not.toContain("[tool:")
+    expect(tail.transcript_truncated).toBe(true)
+    const around = JSON.parse(await recallGet(db, api(sessions, messages), { session_id: "ses_g", query: "unicorn", max_chars: 2000 }))
+    expect(around.query_matched).toBe(true)
+    expect(around.transcript).toContain("[user] the unicorn decision was made")
+    expect(around.transcript).toContain("early 39")
+    expect(around.transcript.length).toBeLessThanOrEqual(2000)
+    const none = JSON.parse(await recallGet(db, api(sessions, messages), { session_id: "ses_g", query: "absentword", max_chars: 2000 }))
+    expect(none.query_matched).toBe(false)
+    expect(none.transcript).toEqual(tail.transcript)
+    await expect(recallGet(db, api({}, {}), { session_id: "ses_missing" })).rejects.toThrow("session not found")
+  })
+})
+
+describe("setup", () => {
+  test("an unopenable index path leaves both tools answering unavailable", async () => {
+    const ctx = makeMockCtx({ options: { indexPath: "/dev/null/recall-index.db" } })
+    const cleanup = await plugin.setup(ctx)
+    for (const tool of ctx._tools) expect((await tool.execute({ query: "x", session_id: "ses_x" }, {})).content).toStartWith("recall index unavailable:")
+    cleanup()
+  })
+
+  test("a schema version mismatch recreates the index", async () => {
+    const path = scratchIndex()
+    const db = await openIndex(path)
+    applySession(db, record("ses_v"), [user("keep")])
+    db.run("PRAGMA user_version = 99")
+    db.close()
+    const again = await openIndex(path)
+    expect(count(again, "SELECT count(*) AS n FROM sessions")).toBe(0)
+    expect((again.query("PRAGMA user_version").get() as any).user_version).toBe(1)
+  })
+
+  test("plugin indexes settled sessions from events, answers both tools and survives a reload", async () => {
+    const ctx = makeMockCtx({
+      sessions: { ses_a: sessionInfo("ses_a", { title: "Garmin build" }), ses_b: sessionInfo("ses_b", { title: "Mail", projectID: "proj_b", location: { directory: "/tmp/project-b" } }) },
+      messages: { ses_a: [user("build the garmin mesh radio firmware"), assistant("compiled")], ses_b: [user("rotate dkim signer keys")] },
+    })
+    const cleanup = await plugin.setup(ctx)
+    expect(ctx._tools.map((tool: any) => tool.name)).toEqual(["recall", "recall_get"])
+    ctx.emit({ type: "session.created", created: 1, data: { sessionID: "ses_a", projectID: "proj_a", location: { directory: "/tmp/project-a" }, title: "Garmin build" } })
+    ctx.emit({ type: "session.execution.succeeded", created: 2, data: { sessionID: "ses_a" } })
+    ctx.emit({ type: "session.execution.succeeded", created: 4, data: { sessionID: "ses_b" } })
+    await ctx.settle()
+    const [recallTool, getTool] = ctx._tools
+    const hits = JSON.parse((await recallTool.execute({ query: "dkim signer" }, {})).content)
+    expect(hits.hits.map((hit: any) => hit.session_id)).toEqual(["ses_b"])
+    expect(hits.hits[0].snippets[0]).toContain("dkim signer")
+    expect(JSON.parse((await recallTool.execute({ query: "garmin", directory: "/tmp/project-b" }, {})).content).hits).toEqual([])
+    const got = JSON.parse((await getTool.execute({ session_id: "ses_a" })).content)
+    expect(got.session.title).toBe("Garmin build")
+    expect(got.transcript).toBe("[user] build the garmin mesh radio firmware\n[assistant] compiled")
+    const system: any[] = []
+    ctx._hooks.context[0]({ system })
+    ctx._hooks.context[0]({ system })
+    expect(system).toHaveLength(1)
+    expect(system[0].text).toContain("[recall-nudge]")
+    expect(system[0].text).not.toContain("only covers")
+    const rows = async () => {
+      const db = new Database(ctx.options.indexPath as string, { readonly: true })
+      const n = count(db, "SELECT count(*) AS n FROM doc")
+      db.close()
+      return n
+    }
+    const before = await rows()
+    cleanup()
+    // A hot reload: a fresh instance on the same file, sessions settling again, adds nothing.
+    const reloaded = await plugin.setup(ctx)
+    ctx.emit({ type: "session.execution.succeeded", created: 5, data: { sessionID: "ses_a" } })
+    await ctx.settle()
+    expect(await rows()).toBe(before)
+    ctx.emit({ type: "session.deleted", created: 6, data: { sessionID: "ses_b" } })
+    await ctx.settle()
+    expect(JSON.parse((await ctx._tools[2].execute({ query: "dkim" }, {})).content).hits).toEqual([])
+    reloaded()
+  })
+
+  test("nudge can be disabled by options", async () => {
+    const ctx = makeMockCtx({ options: { nudge: false } })
+    const cleanup = await plugin.setup(ctx)
+    expect(ctx._hooks.context).toBeUndefined()
+    cleanup()
+  })
+})
+
+describe("legacy clear", () => {
+  const seed = (ctx: ReturnType<typeof makeMockCtx>) => {
+    for (let i = 0; i < 450; i++) ctx._store.set(`t:ses_${i}`, { text: "x" }), ctx._store.set(`s:ses_${i}`, { id: `ses_${i}` })
+    ctx._store.set("meta", { started: 1 })
+  }
+
+  test("standalone removes t:, s: and meta; shared keeps opencode-meta's keys", async () => {
+    const alone = makeMockCtx()
+    seed(alone)
+    expect(await clearLegacy(alone.storage, false, 0)).toBe(901)
+    expect(alone._store.size).toBe(0)
+    const shared = makeMockCtx()
+    seed(shared)
+    expect(await clearLegacy(shared.storage, true, 0)).toBe(450)
+    expect([...shared._store.keys()].every((key) => !key.startsWith("t:"))).toBe(true)
+    expect(shared._store.size).toBe(451)
+  })
+
+  test("runs only when the option is set", async () => {
+    const ctx = makeMockCtx()
+    seed(ctx)
+    ;(await plugin.setup(ctx))()
+    expect(ctx._store.size).toBe(901)
+  })
 })
 
 describe("session-index", () => {
-  test("converts Session.Info and events into records", () => {
-    const record = sessionFromInfo(sessionInfo("ses_1", { parentID: "ses_0" }))!
-    expect(record).toMatchObject({ id: "ses_1", parentID: "ses_0", directory: "/tmp/project-a", created: 1_700_000_000_000 })
-    expect(messageText(userMessage("hello"))).toEqual({ role: "user", text: "hello", created: 1 })
-    expect(messageText(assistantMessage("hi", "read"))!.text).toBe("hi\n[tool:read]")
-    expect(messageText({ type: "assistant", content: [{ type: "reasoning", text: "x" }] })).toBeUndefined()
-  })
-
-  test("applies created, renamed, settled and deleted events idempotently", async () => {
+  test("converts Session.Info and applies created, renamed, settled and deleted events", async () => {
+    expect(sessionFromInfo(sessionInfo("ses_1", { parentID: "ses_0" }))).toMatchObject({ id: "ses_1", parentID: "ses_0", directory: "/tmp/project-a", created: 1_700_000_000_000 })
     const ctx = makeMockCtx()
     const created = { type: "session.created", created: 5, data: { sessionID: "ses_1", projectID: "p", location: { directory: "/d" }, title: "t" } }
     await applyEvent(ctx.storage, created)
@@ -35,104 +332,17 @@ describe("session-index", () => {
     expect(await applyEvent(ctx.storage, { type: "unrelated", data: {} })).toBe(false)
   })
 
+  test("listSessions returns more than 2,000 records", async () => {
+    const ctx = makeMockCtx()
+    for (let i = 0; i < 2500; i++) ctx._store.set(`s:ses_${String(i).padStart(5, "0")}`, { id: `ses_${i}`, created: 0, updated: 0 })
+    expect(await listSessions(ctx.storage)).toHaveLength(2500)
+    expect(await listSessions(ctx.storage, 10)).toHaveLength(10)
+  })
+
   test("bounds serialised output", () => {
     const big = { rows: Array.from({ length: 500 }, (_, i) => ({ i, text: "x".repeat(100) })) }
     const output = boundedJson(big, 4096)
     expect(Buffer.byteLength(output)).toBeLessThanOrEqual(4096)
     expect(JSON.parse(output).output_truncated).toBe(true)
-  })
-})
-
-describe("recall-lite", () => {
-  test("validates arguments", () => {
-    expect(() => validateRecallArgs({})).toThrow("query")
-    expect(() => validateRecallArgs({ query: "a", limit: 99 })).toThrow("limit")
-    expect(validateRecallArgs({ query: " dkim " })).toMatchObject({ query: "dkim", limit: 8 })
-    expect(terms("Fix the DKIM signer")).toEqual(["fix", "the", "dkim", "signer"])
-  })
-
-  test("builds a bounded text document keeping the newest lines", () => {
-    const messages = Array.from({ length: 200 }, (_, i) => userMessage(`line ${i} ${"y".repeat(500)}`))
-    const doc = buildTextDoc(messages, 1)
-    expect(Buffer.byteLength(doc.text)).toBeLessThanOrEqual(32 * 1024)
-    expect(doc.text.endsWith("y".repeat(500))).toBe(true)
-    expect(doc.text.includes("line 199 ")).toBe(true)
-    expect(doc.text.includes("line 0 ")).toBe(false)
-  })
-
-  test("produces exactly what the old drop-the-oldest-line algorithm produced", () => {
-    const clip = (value: string, max: number) =>
-      Buffer.byteLength(value) <= max ? value : `${Buffer.from(value).subarray(0, max).toString("utf8")}…`
-    const reference = (messages: unknown[]) => {
-      const lines = messages.map((message: any) => `[user] ${clip(message.text.replace(/\s+/g, " ").trim(), 2 * 1024)}`)
-      let text = lines.join("\n")
-      while (Buffer.byteLength(text) > 32 * 1024 && lines.length > 1) {
-        lines.shift()
-        text = lines.join("\n")
-      }
-      return clip(text, 32 * 1024)
-    }
-    for (const [count, size] of [[1, 10], [3, 5_000], [15, 2_100], [16, 2_100], [40, 900], [200, 3_000], [7, 1_999]]) {
-      const messages = Array.from({ length: count }, (_, i) => userMessage(`m${i} ${"é".repeat(size)}`))
-      expect(buildTextDoc(messages, 1).text).toBe(reference(messages))
-    }
-  })
-
-  test("stays fast on a very long session (it used to be quadratic and stall the server)", () => {
-    const messages = Array.from({ length: 5_000 }, (_, i) => userMessage(`line ${i} ${"z".repeat(3_000)}`))
-    const start = performance.now()
-    const doc = buildTextDoc(messages, 1)
-    expect(performance.now() - start).toBeLessThan(200)
-    expect(doc.text.includes("line 4999 ")).toBe(true)
-    expect(Buffer.byteLength(doc.text)).toBeLessThanOrEqual(32 * 1024)
-  })
-
-  test("scores titles above bodies and produces snippets", () => {
-    const record = { id: "s", title: "DKIM migration", created: 0, updated: 0 }
-    const doc = { updated: 0, text: "[user] please check the dkim signer later\n[assistant] done" }
-    const result = score(record, doc, "dkim signer")
-    expect(result.score).toBeGreaterThan(5)
-    expect(result.snippets[0]).toContain("dkim signer")
-    expect(score(record, doc, "unrelated").score).toBe(0)
-  })
-
-  test("plugin registers tools, indexes settled sessions and answers recall", async () => {
-    const ctx = makeMockCtx({
-      sessions: { ses_a: sessionInfo("ses_a", { title: "Garmin build" }), ses_b: sessionInfo("ses_b", { title: "Mail", location: { directory: "/tmp/project-b" } }) },
-      messages: { ses_a: [userMessage("build the garmin mesh radio firmware"), assistantMessage("compiled", "shell")], ses_b: [userMessage("rotate dkim signer keys")] },
-    })
-    const cleanup = await plugin.setup(ctx)
-    expect(ctx._tools.map((tool: any) => tool.name)).toEqual(["recall", "recall_get"])
-    expect(ctx._hooks.context).toHaveLength(1)
-    ctx.emit({ type: "session.created", created: 1, data: { sessionID: "ses_a", projectID: "proj_a", location: { directory: "/tmp/project-a" }, title: "Garmin build" } })
-    ctx.emit({ type: "session.execution.succeeded", created: 2, data: { sessionID: "ses_a" } })
-    ctx.emit({ type: "session.created", created: 3, data: { sessionID: "ses_b", projectID: "proj_b", location: { directory: "/tmp/project-b" }, title: "Mail" } })
-    ctx.emit({ type: "session.execution.succeeded", created: 4, data: { sessionID: "ses_b" } })
-    await ctx.settle()
-    const hits = JSON.parse(await recall(ctx.storage, { query: "dkim signer" }))
-    expect(hits.hits.map((hit: any) => hit.session_id)).toEqual(["ses_b"])
-    expect(hits.hits[0].snippets[0]).toContain("dkim signer")
-    const filtered = JSON.parse(await recall(ctx.storage, { query: "garmin", directory: "/tmp/project-b" }))
-    expect(filtered.hits).toEqual([])
-    const tool = ctx._tools[0]
-    const viaTool = JSON.parse((await tool.execute({ query: "garmin" }, { sessionID: "ses_a" })).content)
-    expect(viaTool.hits[0].session_id).toBe("ses_a")
-    const got = JSON.parse(await recallGet(ctx.session, ctx.storage, { session_id: "ses_a" }))
-    expect(got.session.title).toBe("Garmin build")
-    expect(got.transcript).toContain("[tool:shell]")
-    const system: any[] = []
-    ctx._hooks.context[0]({ system })
-    ctx._hooks.context[0]({ system })
-    expect(system).toHaveLength(1)
-    expect(system[0].text).toContain("[recall-nudge]")
-    cleanup()
-    if (typeof cleanup === "function") cleanup()
-  })
-
-  test("nudge can be disabled by options", async () => {
-    const ctx = makeMockCtx({ options: { nudge: false } })
-    const cleanup = await plugin.setup(ctx)
-    expect(ctx._hooks.context).toBeUndefined()
-    cleanup()
   })
 })

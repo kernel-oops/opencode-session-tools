@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import plugin from "./index.ts"
 import { makeMockCtx } from "./plugins/opencode-recall-lite/mock-ctx.ts"
 
-test("the combined entry registers all five tools, a single session indexer and the relay's turn-end watcher", async () => {
+test("the combined entry registers all five tools, the recall indexer, one session-record indexer and the relay's turn-end watcher", async () => {
   const ctx: any = makeMockCtx()
   let subscriptions = 0
   const subscribe = ctx.event.subscribe
@@ -12,8 +12,8 @@ test("the combined entry registers all five tools, a single session indexer and 
   }
   const stop = await plugin.setup(ctx)
   expect(ctx._tools.map((tool: any) => tool.name).sort()).toEqual(["opencode_meta", "peer_inbox", "recall", "recall_get", "send_message"])
-  // One subscription for the shared session indexer, one for the parent relay's turn-end watcher.
-  expect(subscriptions).toBe(2)
+  // recall's search index, opencode-meta's session records (shared storage) and the parent relay's turn-end watcher.
+  expect(subscriptions).toBe(3)
   expect(Object.keys(await import("./index.ts"))).toEqual(["default"])
   await stop()
 })

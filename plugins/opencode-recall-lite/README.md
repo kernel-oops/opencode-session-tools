@@ -4,28 +4,35 @@ A small replacement for [opencode-session-recall](https://github.com/rmk40/openc
 
 ## Tools
 
-- `recall` — `query` (required), optional `directory`, `project`, `days`, `limit` (≤ 20). Ranks indexed sessions by phrase/term matches in titles (weighted) and transcripts, returning bounded snippets.
-- `recall_get` — `session_id`, optional `max_chars` (≤ 49 152). Refreshes that session from the live API and returns its metadata plus the transcript tail.
+- `recall` — `query` (required), optional `directory`, `project`, `days`, `limit` (≤ 20). BM25 search over all history: session titles (weight 8), compress and compaction summaries (4) and transcript text (1). Returns ranked sessions with up to three labelled snippets each (`[title]`, `[summary]`, `[compaction]`, `[user]`, `[assistant]`, `[synthetic]`).
+- `recall_get` — `session_id`, optional `max_chars` (≤ 49 152) and `query`. Refreshes that session, then returns its metadata and the newest part of its indexed transcript, or with `query` the part around the best match in that session. History from before a core compaction is included.
 
 Both tools are registered with `codemode: false` so the model sees them directly rather than only through the `execute` codemode tool.
 
 ## How it indexes
 
-This plugin keeps its own index in the plugin's scoped storage (`ctx.storage`, backed by the server KV table). It does not backfill from `ctx.session.list`:
+The index is the plugin's own SQLite file with an FTS5 table (`porter unicode61` tokeniser), separate from the OpenCode database, disposable and rebuildable. It needs Bun's `bun:sqlite` (the OpenCode server runs on Bun). Default path: `plugin/recall-index.db` beside `$OPENCODE_DB`, else `$XDG_DATA_HOME/opencode/plugin/recall-index.db`; set `"options": { "indexPath": "..." }` to choose. If the file cannot be opened, both tools answer `recall index unavailable: <reason>` and nothing else is affected.
 
-- `session.created` / `session.renamed` / `session.deleted` events maintain a session record (`s:<id>`: title, parent, project, directory, agent, timestamps).
-- `session.execution.succeeded|failed|interrupted` events trigger a refresh: `ctx.session.get` for metadata and `ctx.session.context` for the messages, which are flattened into a role-labelled text document (`t:<id>`, newest 32 KiB kept, 2 KiB per message).
-- Calling `recall` also refreshes the calling session; `recall_get` refreshes its target.
+- `session.created`, `session.renamed` and `session.deleted` events maintain the session row and its title row.
+- `session.execution.succeeded|failed|interrupted` events refresh the session: `ctx.session.get` and `ctx.session.context`, then one write transaction adds rows for every message not yet indexed (tracked exactly by message ID, so repeats and the several per-location plugin instances never duplicate rows). An unfinished final assistant message waits for the next refresh. `recall` also refreshes the calling session, and `recall_get` its target.
+- Rows are append-only. A KCP compress adds summary rows; a core compaction adds its summary and the rows of the messages it replaced stay.
+- Indexed: titles, user, assistant text and synthetic messages (subagent reports, cross-session messages), compress summaries and compaction summaries, each clipped to 64 KiB. Not indexed: tool calls and output, reasoning and system notices.
 
-Storage is global per plugin id, so sessions from every project directory on the server land in one index even though OpenCode instantiates the plugin once per location.
+**History.** Live events only cover new activity, and `ctx.session.context` cannot see text from before a compaction, so existing history is loaded once with `scripts/recall-backfill.ts`. It opens the OpenCode database read-only and writes only the index file; a rerun only does sessions that changed, and `--rebuild` empties the index first:
+
+```bash
+ionice -c3 nice bun scripts/recall-backfill.ts --db ~/.local/share/opencode/opencode.db [--index PATH] [--rebuild] [--sleep-ms N]
+```
 
 ## Limits (read before relying on it)
 
-- **Only sessions seen since the plugin first ran are searchable.** Plugin event subscriptions are live-only and there is no backfill, so v1 history and sessions created before activation are not indexed. `recall_get`/`opencode_meta` can still address any session directly by ID.
-- Transcript text comes from `ctx.session.context`, i.e. the messages currently in model context; compacted-away history is not indexed.
-- Ranking is substring/term counting, not BM25 or embeddings.
-- The nudge is added through `ctx.session.hook("context")`; disable it with `"options": { "nudge": false }`. `"debug": true` prints registration/refresh lines to the server log.
+- Matching is by word: a word typed matches its stem and, from three characters, any word it begins (`9fc9b2` finds a hash, `ABC-123` and `lib.ts` match as phrases), but not text in the middle of a word (`folio` does not find `Portfolio`).
+- Very common words (`the`, `with`, …) are left out of the per-word search, though kept in the whole-query phrase.
+- A query made only of very common words scores most of the index: about 0.1 to 0.4 s on a 400,000-row index, against tens of milliseconds for ordinary queries.
+- The nudge is added through `ctx.session.hook("context")`; disable it with `"options": { "nudge": false }`. `"debug": true` prints refresh errors to the server log.
+
+**Upgrading from 0.2.** 0.2 kept its index in plugin storage (the server's `kv` table). Once the new index is accepted, set `"options": { "clearLegacy": true }` for one load: it removes those keys in paced pages, once per server process, and logs the count. (In the combined npm entry it only removes the old transcript documents; opencode-meta still uses the session records.)
 
 ## Files
 
-`index.ts` (plain `{ id, setup }` export; local plugins outside the OpenCode repository cannot import `@opencode/plugin` at runtime), `lib.ts`, `session-index.ts` (shared with `../opencode-meta`), `mock-ctx.ts` and `index.test.ts` (Bun tests).
+`index.ts` (plain `{ id, setup }` export; local plugins outside the OpenCode repository cannot import `@opencode/plugin` at runtime), `lib.ts`, `session-index.ts` (shared with `../opencode-meta`), `../../scripts/recall-backfill.ts`, `mock-ctx.ts` and `index.test.ts` (Bun tests).

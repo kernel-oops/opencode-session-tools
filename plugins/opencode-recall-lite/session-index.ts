@@ -1,5 +1,6 @@
 // Shared, dependency-free session index kept in the plugin's scoped storage.
-// Both opencode-meta and opencode-recall-lite import this file by relative path.
+// opencode-meta keeps its session index here; opencode-recall-lite reuses the event and record helpers.
+// Both import this file by relative path.
 
 export interface SessionRecord {
   id: string
@@ -25,7 +26,6 @@ export interface StorageLike {
 
 export const SESSION_PREFIX = "s:"
 export const META_KEY = "meta"
-export const DEFAULT_SESSION_LIMIT = 2000
 export const MAX_STRING_BYTES = 8 * 1024
 
 export function millis(value: unknown): number | undefined {
@@ -114,11 +114,12 @@ export async function removeSession(storage: StorageLike, id: string): Promise<v
   await storage.remove(SESSION_PREFIX + id)
 }
 
-export async function listSessions(storage: StorageLike, limit = DEFAULT_SESSION_LIMIT): Promise<SessionRecord[]> {
+/** Every indexed session record (or the first `limit`), read 1,000 at a time, the storage page maximum. */
+export async function listSessions(storage: StorageLike, limit = Infinity): Promise<SessionRecord[]> {
   const out: SessionRecord[] = []
   let after: string | undefined
   while (out.length < limit) {
-    const page = await storage.scan({ prefix: SESSION_PREFIX, after, limit: Math.min(200, limit - out.length) })
+    const page = await storage.scan({ prefix: SESSION_PREFIX, after, limit: Math.min(1000, limit - out.length) })
     for (const entry of page.entries) {
       if (entry.value && typeof entry.value === "object") out.push(entry.value as SessionRecord)
     }
@@ -195,11 +196,11 @@ export interface EventSource {
   subscribe(options?: { signal?: AbortSignal }): AsyncIterable<unknown>
 }
 
-/** Subscribe to server events and keep the index current until the returned cleanup runs. */
-export function startIndexing(
+/** Run `handle` for each server event until the returned cleanup runs; a failing event is reported, not fatal. */
+export function subscribeEvents(
   events: EventSource,
-  storage: StorageLike,
-  options: ApplyOptions & { onError?: (error: unknown) => void } = {},
+  handle: (event: unknown) => Promise<unknown>,
+  onError?: (error: unknown) => void,
 ): () => void {
   const controller = new AbortController()
   void (async () => {
@@ -207,16 +208,25 @@ export function startIndexing(
       for await (const event of events.subscribe({ signal: controller.signal })) {
         if (controller.signal.aborted) break
         try {
-          await applyEvent(storage, event, options)
+          await handle(event)
         } catch (error) {
-          options.onError?.(error)
+          onError?.(error)
         }
       }
     } catch (error) {
-      if (!controller.signal.aborted) options.onError?.(error)
+      if (!controller.signal.aborted) onError?.(error)
     }
   })()
   return () => controller.abort()
+}
+
+/** Subscribe to server events and keep the index current until the returned cleanup runs. */
+export function startIndexing(
+  events: EventSource,
+  storage: StorageLike,
+  options: ApplyOptions & { onError?: (error: unknown) => void } = {},
+): () => void {
+  return subscribeEvents(events, (event) => applyEvent(storage, event, options), options.onError)
 }
 
 export function sanitise(value: unknown, maxStringBytes = MAX_STRING_BYTES): any {
@@ -258,28 +268,4 @@ export function boundedJson(value: unknown, maxBytes: number): string {
     output = JSON.stringify(clean, null, 2)
   }
   return output
-}
-
-/** Extract role-labelled plain text from a v2 session message; undefined when there is nothing worth indexing. */
-export function messageText(message: any): { role: string; text: string; created?: number } | undefined {
-  if (!message || typeof message !== "object") return undefined
-  const created = millis(message.time?.created)
-  const type = message.type
-  if (type === "user" || type === "synthetic" || type === "system" || type === "skill") {
-    const value = text(message.text)
-    return value ? { role: type, text: value, created } : undefined
-  }
-  if (type === "shell") {
-    const value = text(message.command)
-    return value ? { role: "shell", text: `$ ${value}`, created } : undefined
-  }
-  if (type === "assistant") {
-    const parts: string[] = []
-    for (const part of Array.isArray(message.content) ? message.content : []) {
-      if (part?.type === "text" && text(part.text)) parts.push(part.text)
-      else if (part?.type === "tool" && text(part.name)) parts.push(`[tool:${part.name}]`)
-    }
-    return parts.length ? { role: "assistant", text: parts.join("\n"), created } : undefined
-  }
-  return undefined
 }

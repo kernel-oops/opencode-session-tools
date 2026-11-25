@@ -1,4 +1,16 @@
 // Test-only mock of the v2 Promise plugin context surface these plugins use.
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+
+/** A fresh scratch index path, so no test ever opens the default (live) index location. */
+const scratch: string[] = []
+process.once("exit", () => scratch.forEach((dir) => rmSync(dir, { recursive: true, force: true })))
+export function scratchIndex() {
+  const dir = mkdtempSync(join(tmpdir(), "recall-test-"))
+  scratch.push(dir)
+  return join(dir, "recall-index.db")
+}
 export interface Emitted { type: string; created: number; data: Record<string, unknown> }
 
 export function makeMockCtx(seed: { sessions?: Record<string, any>; messages?: Record<string, any[]>; options?: Record<string, unknown> } = {}) {
@@ -11,7 +23,7 @@ export function makeMockCtx(seed: { sessions?: Record<string, any>; messages?: R
   const ctx = {
     app: { name: "opencode", version: "2.0.3-test", channel: "prod" },
     location: { directory: "/tmp/project-a", project: { id: "proj_a" } },
-    options: seed.options ?? {},
+    options: { indexPath: scratchIndex(), ...seed.options },
     storage: {
       get: async (key: string) => store.get(key),
       set: async (key: string, value: unknown) => void store.set(key, JSON.parse(JSON.stringify(value))),

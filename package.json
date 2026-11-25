@@ -1,7 +1,7 @@
 {
   "name": "@kerneloops/opencode-session-tools",
-  "version": "0.2.1",
-  "description": "Session tools for OpenCode 2.2: session metadata, history recall, cross-session messaging, digests and a passive peer inbox",
+  "version": "0.3.0",
+  "description": "Session tools for OpenCode 2.2: session metadata, full-history recall, cross-session messaging, digests and a passive peer inbox",
   "author": "Marc <marc@kernel-panic.im>",
   "type": "module",
   "main": "index.ts",
@@ -16,6 +16,7 @@
     "plugins/opencode-recall-lite/README.md",
     "!**/*.test.ts",
     "!plugins/opencode-recall-lite/mock-ctx.ts",
+    "scripts/recall-backfill.ts",
     "README.md",
     "LICENSE"
   ],
