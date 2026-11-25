@@ -56,7 +56,7 @@ export const SEND_DESCRIPTION =
   "when its work is merged, or to report something it needs. By default the target receives it at its next step " +
   "boundary (after any tool call already running), marked as coming from this session; it cannot approve anything or " +
   "answer a permission prompt there. A message to the session that launched you is held until you next call a tool, or merged with your final reply if you finish first, so never repeat it there. " +
-  "To give your own subagent more work, call the subagent tool with its sessionID instead: a finished subagent woken by a message is untracked and its result does not come back. " +
+  "To give your own subagent more work, prefer the subagent tool with its sessionID: a finished child woken by a message is re-tracked by core and its final reply arrives as a follow-up completion. " +
   "Set `priority` honestly: \"urgent\" only when the target must act now (a blocker, a failure, a decision or permission it must give, a security/data-loss/live-incident issue, or the answer to a question it is waiting on); everything else, including progress reports, FYI and finished work, is \"normal\" (the default). A target in digest mode holds normal messages for its next digest (`held: true, digest: true`, with roughly when): that is expected, so do not resend or upgrade a routine message to get it through faster. " +
   "An urgent message must include `urgent_reason`, starting with its category (blocker, failure, decision, permission, incident, awaited-reply); without one it is sent as normal and the result says so. " +
   "Not urgent: progress reports, \"review started\", \"sent X directly to Y\", a hash or result nobody is waiting on, a green test run, a plan or summary. " +
@@ -405,10 +405,10 @@ export async function sendMessage(
     delivery,
     ...(digestOn ? { priority } : {}),
     ...outcome,
-    // A finished subagent woken by a message is not tracked by its parent, and its final reply reaches nobody.
+    // B12 core re-tracks late turns of finished children for their existing parent.
     ...(ownSubagent
       ? {
-          note: `${target.id} is your own subagent. If it had already finished, this message restarts it untracked and its final reply will not come back to you: to give it more work, call the subagent tool with sessionID "${target.id}" instead.`,
+          note: `${target.id} is your own subagent. If it had already finished, core re-tracks this new turn and its final reply arrives as a follow-up completion. Prefer the subagent tool with sessionID "${target.id}" for an explicit continuation.`,
         }
       : {}),
   }

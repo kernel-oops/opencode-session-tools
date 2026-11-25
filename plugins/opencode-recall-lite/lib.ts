@@ -1,5 +1,6 @@
 import {
   boundedJson,
+  sanitise,
   getSession,
   listSessions,
   markStarted,
@@ -26,6 +27,8 @@ export const NUDGE =
 export interface TextDoc {
   updated: number
   text: string
+  /** Older messages were left out, or a message was clipped. */
+  truncated?: boolean
 }
 
 export interface SessionApiLike {
@@ -45,19 +48,32 @@ function clipBytes(value: string, maxBytes: number): string {
  * used to join every line and drop the oldest one at a time, which is quadratic: on a 4,700-message session
  * that blocked the server's event loop for ~20 s whenever the session settled.)
  */
-export function buildTextDoc(messages: unknown[], updated: number): TextDoc {
+export function buildTextDoc(
+  messages: unknown[],
+  updated: number,
+  maxBytes = MAX_SESSION_TEXT_BYTES,
+  maxMessageBytes = MAX_MESSAGE_TEXT_BYTES,
+): TextDoc {
   const kept: string[] = []
   let bytes = 0
+  let truncated = false
   for (let index = messages.length - 1; index >= 0; index--) {
     const entry = messageText(messages[index])
     if (!entry) continue
-    const line = `[${entry.role}] ${clipBytes(entry.text.replace(/\s+/g, " ").trim(), MAX_MESSAGE_TEXT_BYTES)}`
+    const body = entry.text.replace(/\s+/g, " ").trim()
+    const line = `[${entry.role}] ${clipBytes(body, maxMessageBytes)}`
     const size = Buffer.byteLength(line) + (kept.length > 0 ? 1 : 0)
-    if (kept.length > 0 && bytes + size > MAX_SESSION_TEXT_BYTES) break
+    if (kept.length > 0 && bytes + size > maxBytes) {
+      truncated = true
+      break
+    }
+    if (Buffer.byteLength(body) > maxMessageBytes) truncated = true
     kept.push(line)
     bytes += size
   }
-  return { updated, text: clipBytes(kept.reverse().join("\n"), MAX_SESSION_TEXT_BYTES) }
+  const joined = kept.reverse().join("\n")
+  if (Buffer.byteLength(joined) > maxBytes) truncated = true
+  return { updated, text: clipBytes(joined, maxBytes), ...(truncated ? { truncated } : {}) }
 }
 
 /** Refresh one session's record and text document from the live session API. */
@@ -67,14 +83,24 @@ export async function refreshSession(
   sessionID: string,
   now = Date.now(),
 ): Promise<SessionRecord | undefined> {
+  return (await refresh(sessions, storage, sessionID, now))?.record
+}
+
+/** As refreshSession, also returning the context messages it read. */
+async function refresh(
+  sessions: SessionApiLike,
+  storage: StorageLike,
+  sessionID: string,
+  now = Date.now(),
+): Promise<{ record: SessionRecord; messages: unknown[] } | undefined> {
   const info = await sessions.get({ sessionID }).catch(() => undefined)
   const record = sessionFromInfo(info, now)
   if (!record) return undefined
   const stored = await upsertSession(storage, record)
-  const messages = await sessions.context({ sessionID }).catch(() => [])
-  const doc = buildTextDoc(Array.isArray(messages) ? messages : [], stored.updated)
-  await storage.set(TEXT_PREFIX + sessionID, doc)
-  return stored
+  const context = await sessions.context({ sessionID }).catch(() => [])
+  const messages = Array.isArray(context) ? context : []
+  await storage.set(TEXT_PREFIX + sessionID, buildTextDoc(messages, stored.updated))
+  return { record: stored, messages }
 }
 
 export async function getTextDoc(storage: StorageLike, sessionID: string): Promise<TextDoc | undefined> {
@@ -241,28 +267,39 @@ export function validateGetArgs(args: unknown): RecallGetArgs {
 
 export async function recallGet(sessions: SessionApiLike, storage: StorageLike, rawArgs: unknown): Promise<string> {
   const args = validateGetArgs(rawArgs)
-  const record = (await refreshSession(sessions, storage, args.session_id)) ?? (await getSession(storage, args.session_id))
+  const live = await refresh(sessions, storage, args.session_id)
+  const record = live?.record ?? (await getSession(storage, args.session_id))
   if (!record) throw new Error(`session not found: ${args.session_id}`)
-  const doc = await getTextDoc(storage, args.session_id)
+  // Built from the live context with the whole budget available to one message, so the newest message
+  // (a worker's latest report) comes back complete. The stored 32 KiB search document is the fallback.
+  const doc = live?.messages.length
+    ? buildTextDoc(live.messages, record.updated, MAX_GET_BYTES, MAX_GET_BYTES)
+    : await getTextDoc(storage, args.session_id)
   const text = doc?.text ?? ""
+  const session = sanitise({
+    id: record.id,
+    title: record.title,
+    directory: record.directory,
+    project_id: record.projectID,
+    parent_id: record.parentID,
+    agent: record.agent,
+    created: new Date(record.created).toISOString(),
+    updated: new Date(record.updated).toISOString(),
+  })
+  // Not boundedJson: it clips every string to its first 8 KiB, which returned the oldest part of the
+  // window and dropped the newest. Instead keep the whole reply within the old bound by dropping the oldest text.
+  const render = (transcript: string) =>
+    JSON.stringify(
+      { session, transcript, transcript_truncated: transcript.length < text.length || doc?.truncated === true },
+      null,
+      2,
+    )
   const clipped = text.length > args.max_chars! ? `…${text.slice(text.length - args.max_chars!)}` : text
-  return boundedJson(
-    {
-      session: {
-        id: record.id,
-        title: record.title,
-        directory: record.directory,
-        project_id: record.projectID,
-        parent_id: record.parentID,
-        agent: record.agent,
-        created: new Date(record.created).toISOString(),
-        updated: new Date(record.updated).toISOString(),
-      },
-      transcript: clipped,
-      transcript_truncated: clipped.length < text.length,
-    },
-    MAX_GET_BYTES + 2048,
-  )
+  let output = render(clipped)
+  const excess = Buffer.byteLength(output) - (MAX_GET_BYTES + 2048)
+  // Each dropped character removes at least one output byte; +4 also covers re-adding the 3-byte ellipsis.
+  if (excess > 0) output = render(`…${clipped.slice(excess + 4)}`)
+  return output
 }
 
 export const RECALL_INPUT = {
