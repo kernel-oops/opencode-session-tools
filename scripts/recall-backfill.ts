@@ -15,17 +15,28 @@ export interface BackfillOptions {
   log?: (line: string) => void
 }
 
-/** A stored message in the shape `ctx.session.context` returns: row data plus id and type, parts as content. */
+/**
+ * A stored message in the shape `ctx.session.context` returns (row data plus id and type, parts as content), cut
+ * down to what indexing reads, so a session with large tool outputs stays small in memory.
+ */
 export function hydrate(row: { id: string; type: string; data: string }, parts: unknown[] | undefined): any {
   const data = JSON.parse(row.data)
-  const message = { ...data, id: row.id, type: row.type }
-  if (parts) message.content = Array.isArray(data.content) ? [...parts, ...data.content] : parts
-  return message
+  const content = parts ? (Array.isArray(data.content) ? [...parts, ...data.content] : parts) : data.content
+  return {
+    id: row.id,
+    type: row.type,
+    text: data.text,
+    status: data.status,
+    summary: data.summary,
+    time: data.time,
+    content: Array.isArray(content) ? content.filter((part: any) => part?.type === "text" || (part?.type === "tool" && part.name === "compress")) : content,
+  }
 }
 
 export async function backfill(options: BackfillOptions) {
   const log = options.log ?? ((line: string) => console.log(line))
-  // Read-only and per-statement (autocommit) reads, so no long read transaction holds back the live WAL checkpoint.
+  // Read-only. Each read lasts one session at most (no transaction across sessions), so the script cannot hold
+  // back the live WAL checkpoint for long.
   const source = new Database(`file:${options.db}?mode=ro`, constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI)
   const index = await openIndex(options.index)
   if (options.rebuild) resetSchema(index, true)
@@ -35,7 +46,7 @@ export async function backfill(options: BackfillOptions) {
     .all() as any[]
   const indexed = index.query("SELECT updated FROM sessions WHERE id = ?")
   const messages = source.query("SELECT id, type, data FROM session_message WHERE session_id = ? ORDER BY seq")
-  const parts = source.query("SELECT message_id, type, data FROM session_part WHERE session_id = ? ORDER BY message_id, ordinal")
+  const parts = source.query("SELECT type, data FROM session_part WHERE session_id = ? AND message_id = ? ORDER BY ordinal")
   let done = 0
   let skipped = 0
   let rows = 0
@@ -45,15 +56,11 @@ export async function backfill(options: BackfillOptions) {
       skipped++
       continue
     }
-    const byMessage = new Map<string, unknown[]>()
-    for (const part of parts.all(session.id) as any[]) {
-      const list = byMessage.get(part.message_id) ?? []
-      list.push({ ...JSON.parse(part.data), type: part.type })
-      byMessage.set(part.message_id, list)
+    const hydrated: any[] = []
+    for (const row of messages.iterate(session.id) as Iterable<any>) {
+      const own = row.type === "assistant" ? (parts.all(session.id, row.id) as any[]) : []
+      hydrated.push(hydrate(row, own.length ? own.map((part) => ({ ...JSON.parse(part.data), type: part.type })) : undefined))
     }
-    const hydrated = (messages.all(session.id) as any[]).map((row) =>
-      hydrate(row, row.type === "assistant" ? byMessage.get(row.id) : undefined),
-    )
     rows += applySession(
       index,
       {

@@ -215,6 +215,11 @@ describe("recall_get", () => {
     expect(none.query_matched).toBe(false)
     expect(none.transcript).toEqual(tail.transcript)
     await expect(recallGet(db, api({}, {}), { session_id: "ses_missing" })).rejects.toThrow("session not found")
+    // Multi-byte text stays within the byte bound of the reply.
+    messages.ses_g = [user("€".repeat(48 * 1024))]
+    const wide = await recallGet(db, api(sessions, messages), { session_id: "ses_g", max_chars: 48 * 1024 })
+    expect(Buffer.byteLength(wide)).toBeLessThanOrEqual(50 * 1024)
+    expect(JSON.parse(wide).transcript_truncated).toBe(true)
   })
 })
 

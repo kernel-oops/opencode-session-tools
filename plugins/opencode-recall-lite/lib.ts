@@ -439,18 +439,19 @@ export async function recallGet(db: Database, sessions: SessionApiLike, rawArgs:
     updated: new Date(record.updated).toISOString(),
   })
   // Not boundedJson: it clips every string to its first 8 KiB. A single centre row longer than max_chars is clipped
-  // from its start, which keeps the newest text of a tail.
+  // from its start, which keeps the newest text of a tail. Multi-byte text is then trimmed to the byte bound.
+  const render = (transcript: string) =>
+    JSON.stringify(
+      { session, ...(args.query ? { query_matched: Boolean(best) } : {}), transcript, transcript_truncated: truncated || transcript !== text },
+      null,
+      2,
+    )
   const clipped = text.length > args.max_chars! ? `…${text.slice(text.length - args.max_chars!)}` : text
-  return JSON.stringify(
-    {
-      session,
-      ...(args.query ? { query_matched: Boolean(best) } : {}),
-      transcript: clipped,
-      transcript_truncated: truncated || clipped !== text,
-    },
-    null,
-    2,
-  )
+  let output = render(clipped)
+  const excess = Buffer.byteLength(output) - (MAX_GET_BYTES + 2048)
+  // Each dropped character removes at least one output byte; +4 also covers re-adding the 3-byte ellipsis.
+  if (excess > 0) output = render(`…${clipped.slice(excess + 4)}`)
+  return output
 }
 
 export const RECALL_INPUT = {
