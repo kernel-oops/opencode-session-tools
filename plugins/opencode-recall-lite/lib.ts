@@ -24,6 +24,8 @@ export const DEFAULT_LIMIT = 8
 export const MAX_LIMIT = 20
 export const MAX_GET_BYTES = 48 * 1024
 const CANDIDATE_ROWS = 500
+export const MAX_QUERY_WORDS = 12
+const MAX_PHRASE_WORDS = 8
 const SNIPPETS_PER_HIT = 3
 /** Title, summary, body. As a bm25() call: `rank MATCH` measured ~1.6x slower on a 360k-row index. */
 const WEIGHTS = "bm25(doc, 8.0, 4.0, 1.0)"
@@ -91,7 +93,8 @@ export function resetSchema(db: Database, force = false) {
     db.run(`CREATE TABLE sessions (
       sid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE,
       title TEXT, parent_id TEXT, project_id TEXT, directory TEXT, agent TEXT,
-      created INTEGER NOT NULL, updated INTEGER NOT NULL, n INTEGER NOT NULL DEFAULT 0)`)
+      created INTEGER NOT NULL, updated INTEGER NOT NULL, n INTEGER NOT NULL DEFAULT 0,
+      backfilled INTEGER NOT NULL DEFAULT 0)`)
     db.run("CREATE INDEX sessions_updated ON sessions (updated)")
     db.run("CREATE TABLE seen (sid INTEGER NOT NULL, msg TEXT NOT NULL, PRIMARY KEY (sid, msg)) WITHOUT ROWID")
     db.run(`CREATE VIRTUAL TABLE doc USING fts5 (title, summary, body, kind UNINDEXED,
@@ -232,44 +235,60 @@ export interface RecallHit {
 const quote = (value: string) => `"${value.replace(/"/g, '""')}"`
 
 // Words in nearly every row: as separate OR clauses they make each query score most of the index (~10x slower at
-// 400k rows) for almost no BM25 weight. They stay in the whole-query phrase.
+// 400k rows) for almost no BM25 weight. A short query keeps them in its whole-query phrase.
 const STOPWORDS = new Set(
   "a an and are as at be but by can do for from has have he i if in is it its no not of on or our she so than that the their them then there these they this to was we were what when which who will with you your".split(" "),
 )
 
-/** The searchable words of a query: 2+ characters with a letter or digit; stopwords dropped unless that is all. */
+/** Searchable words: 2+ characters with a letter or digit, deduplicated, at most MAX_QUERY_WORDS. */
+function words(query: string): string[] {
+  const all = query.split(/\s+/).filter((word) => word.length > 1 && /[\p{L}\p{N}]/u.test(word))
+  return Array.from(new Set(all)).slice(0, MAX_QUERY_WORDS)
+}
+
+/** The words searched on their own: stopwords dropped unless that is all there is. */
 export function queryWords(query: string): string[] {
-  const words = query.split(/\s+/).filter((word) => word.length > 1 && /[\p{L}\p{N}]/u.test(word))
-  const content = words.filter((word) => !STOPWORDS.has(word.toLowerCase()))
-  return content.length ? content : words
+  const all = words(query)
+  const content = all.filter((word) => !STOPWORDS.has(word.toLowerCase()))
+  return content.length ? content : all
 }
 
 /**
  * An FTS5 query from free text: every word is quoted (so nothing typed is FTS syntax), words of 3+ characters
- * are prefix matches, and the whole query is added as a phrase; any clause may match. Empty when nothing is searchable.
+ * are prefix matches, and a short query is also added as a phrase; any clause may match. Long queries are cut to
+ * their first MAX_QUERY_WORDS words: each clause scores every row it matches, so a pasted paragraph would stall the
+ * server's event loop for seconds. Empty when nothing is searchable.
  */
 export function ftsQuery(query: string): string {
+  const clauses = queryWords(query).map((word) => (word.length >= 3 ? `${quote(word)}*` : quote(word)))
   const all = query.split(/\s+/).filter((word) => word.length > 1 && /[\p{L}\p{N}]/u.test(word))
-  const clauses = Array.from(new Set(queryWords(query).map((word) => (word.length >= 3 ? `${quote(word)}*` : quote(word)))))
-  if (all.length > 1) clauses.push(quote(all.join(" ")))
+  if (all.length > 1 && all.length <= MAX_PHRASE_WORDS) clauses.push(quote(all.join(" ")))
   return clauses.join(" OR ")
 }
 
 const oneLine = (value: string) => value.replace(/\s+/g, " ").trim()
 
-/** About 160 characters of a row around the first occurrence of the query, else of its longest word, else its start. */
-export function snippetOf(text: string, query: string): string {
-  const flat = oneLine(text)
+/**
+ * About `width` characters of `flat` around the first occurrence of the query, else of its longest word; undefined
+ * when neither occurs (a stemmed match).
+ */
+function excerpt(flat: string, query: string, width: number): string | undefined {
   const lower = flat.toLowerCase()
   const needles = [query.toLowerCase(), ...queryWords(query).map((word) => word.toLowerCase()).sort((a, b) => b.length - a.length)]
   for (const needle of needles) {
     const at = lower.indexOf(needle)
     if (at < 0) continue
-    const start = Math.max(0, at - 80)
-    const end = Math.min(flat.length, at + needle.length + 80)
+    const start = Math.max(0, Math.min(at - Math.floor((width - needle.length) / 2), flat.length - width))
+    const end = Math.min(flat.length, start + width)
     return `${start > 0 ? "…" : ""}${flat.slice(start, end)}${end < flat.length ? "…" : ""}`
   }
-  return flat.length > 160 ? `${flat.slice(0, 160)}…` : flat
+  return undefined
+}
+
+/** About 160 characters of a row around the query, else its start. */
+export function snippetOf(text: string, query: string): string {
+  const flat = oneLine(text)
+  return excerpt(flat, query, 160) ?? (flat.length > 160 ? `${flat.slice(0, 160)}…` : flat)
 }
 
 export function validateRecallArgs(args: unknown): RecallArgs {
@@ -438,15 +457,19 @@ export async function recallGet(db: Database, sessions: SessionApiLike, rawArgs:
     created: new Date(record.created).toISOString(),
     updated: new Date(record.updated).toISOString(),
   })
-  // Not boundedJson: it clips every string to its first 8 KiB. A single centre row longer than max_chars is clipped
-  // from its start, which keeps the newest text of a tail. Multi-byte text is then trimmed to the byte bound.
+  // Not boundedJson: it clips every string to its first 8 KiB. Text longer than max_chars (a long centre row) is cut
+  // around the match when there is one, else from its start, which keeps the newest text of a tail. Multi-byte
+  // text is then trimmed to the byte bound.
   const render = (transcript: string) =>
     JSON.stringify(
       { session, ...(args.query ? { query_matched: Boolean(best) } : {}), transcript, transcript_truncated: truncated || transcript !== text },
       null,
       2,
     )
-  const clipped = text.length > args.max_chars! ? `…${text.slice(text.length - args.max_chars!)}` : text
+  const clipped =
+    text.length <= args.max_chars!
+      ? text
+      : ((best && excerpt(text, args.query!, args.max_chars! - 2)) ?? `…${text.slice(text.length - args.max_chars!)}`)
   let output = render(clipped)
   const excess = Buffer.byteLength(output) - (MAX_GET_BYTES + 2048)
   // Each dropped character removes at least one output byte; +4 also covers re-adding the 3-byte ellipsis.

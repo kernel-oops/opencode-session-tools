@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite"
-import { describe, expect, test } from "bun:test"
+import { afterAll, describe, expect, test } from "bun:test"
 import plugin from "./index.ts"
 import {
   applySession,
@@ -8,6 +8,7 @@ import {
   ftsQuery,
   handleEvent,
   indexRows,
+  MAX_QUERY_WORDS,
   MAX_ROW_BYTES,
   openIndex,
   recall,
@@ -15,7 +16,9 @@ import {
   validateRecallArgs,
 } from "./lib.ts"
 import { applyEvent, boundedJson, listSessions, sessionFromInfo, type SessionRecord } from "./session-index.ts"
-import { makeMockCtx, scratchIndex, sessionInfo } from "./mock-ctx.ts"
+import { makeMockCtx, removeScratch, scratchIndex, sessionInfo } from "./mock-ctx.ts"
+
+afterAll(removeScratch)
 
 let ids = 0
 const user = (text: string, id = `msg_${++ids}`) => ({ id, type: "user", text, time: { created: { epochMillis: 1 } } })
@@ -169,6 +172,23 @@ describe("recall", () => {
     expect(ftsQuery('the')).toBe('"the"*')
   })
 
+  test("a pasted 1,000-word query is cut to a bounded query and stays fast", async () => {
+    const long = Array.from({ length: 1000 }, (_, i) => `word${i}`).join(" ")
+    const match = ftsQuery(long)
+    expect(match.split(" OR ")).toHaveLength(MAX_QUERY_WORDS)
+    expect(match).not.toContain("word12")
+    expect(ftsQuery("one two three four five six seven eight")).toContain('"one two three four five six seven eight"')
+    expect(ftsQuery("one two three four five six seven eight nine")).not.toContain('"one two')
+    const db = await openIndex(scratchIndex())
+    db.transaction(() => {
+      for (let i = 0; i < 300; i++) applySession(db, record(`ses_${i}`), [user(`word${i % 20} filler text ${"pad ".repeat(50)}`, `m${i}`)])
+    })()
+    const start = performance.now()
+    expect(JSON.parse(recall(db, { query: long })).hits.length).toBeGreaterThan(0)
+    await recallGet(db, { get: async () => undefined, context: async () => [] }, { session_id: "ses_3", query: long })
+    expect(performance.now() - start).toBeLessThan(500)
+  })
+
   test("days, directory and project filters", async () => {
     const db = await openIndex(scratchIndex())
     const now = 1_800_000_000_000
@@ -215,6 +235,13 @@ describe("recall_get", () => {
     expect(none.query_matched).toBe(false)
     expect(none.transcript).toEqual(tail.transcript)
     await expect(recallGet(db, api({}, {}), { session_id: "ses_missing" })).rejects.toThrow("session not found")
+    // A match inside a row longer than max_chars comes back with the text around it, not the row's tail.
+    messages.ses_g = [user(`${"lead ".repeat(3000)}the narwhal clause sits here ${"tail ".repeat(3000)}`)]
+    const long = JSON.parse(await recallGet(db, api(sessions, messages), { session_id: "ses_g", query: "narwhal clause", max_chars: 2000 }))
+    expect(long.query_matched).toBe(true)
+    expect(long.transcript).toContain("the narwhal clause sits here")
+    expect(long.transcript.length).toBeLessThanOrEqual(2000)
+    expect(long.transcript_truncated).toBe(true)
     // Multi-byte text stays within the byte bound of the reply.
     messages.ses_g = [user("€".repeat(48 * 1024))]
     const wide = await recallGet(db, api(sessions, messages), { session_id: "ses_g", max_chars: 48 * 1024 })

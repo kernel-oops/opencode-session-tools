@@ -1,6 +1,8 @@
-import { expect, test } from "bun:test"
+import { afterAll, expect, test } from "bun:test"
 import plugin from "./index.ts"
-import { makeMockCtx } from "./plugins/opencode-recall-lite/mock-ctx.ts"
+import { makeMockCtx, removeScratch } from "./plugins/opencode-recall-lite/mock-ctx.ts"
+
+afterAll(removeScratch)
 
 test("the combined entry registers all five tools, the recall indexer, one session-record indexer and the relay's turn-end watcher", async () => {
   const ctx: any = makeMockCtx()

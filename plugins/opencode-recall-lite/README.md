@@ -18,16 +18,16 @@ The index is the plugin's own SQLite file with an FTS5 table (`porter unicode61`
 - Rows are append-only. A KCP compress adds summary rows; a core compaction adds its summary and the rows of the messages it replaced stay.
 - Indexed: titles, user, assistant text and synthetic messages (subagent reports, cross-session messages), compress summaries and compaction summaries, each clipped to 64 KiB. Not indexed: tool calls and output, reasoning and system notices.
 
-**History.** Live events only cover new activity, and `ctx.session.context` cannot see text from before a compaction, so existing history is loaded once with `scripts/recall-backfill.ts`. It opens the OpenCode database read-only and writes only the index file; a rerun only does sessions that changed, and `--rebuild` empties the index first:
+**History.** Live events only cover new activity, and `ctx.session.context` cannot see text from before a compaction, so existing history is loaded once with `scripts/recall-backfill.ts`. It opens the OpenCode database read-only and writes only the index file. A rerun only reads sessions that changed since it last read them (it keeps its own mark, so plugin refreshes do not hide a session from it); with nothing changed it finishes in milliseconds, so it can run as a periodic catch-up. That catch-up also picks up text a long turn compacted away before the plugin's next refresh. `--rebuild` empties the index first, and `--sleep-ms N` pauses N ms after each session read, to leave a busy server gaps. A message row that cannot be parsed is skipped and logged.
 
 ```bash
-ionice -c3 nice bun scripts/recall-backfill.ts --db ~/.local/share/opencode/opencode.db [--index PATH] [--rebuild] [--sleep-ms N]
+nice bun scripts/recall-backfill.ts --db ~/.local/share/opencode/opencode.db [--index PATH] [--rebuild] [--sleep-ms N]
 ```
 
 ## Limits (read before relying on it)
 
 - Matching is by word: a word typed matches its stem and, from three characters, any word it begins (`9fc9b2` finds a hash, `ABC-123` and `lib.ts` match as phrases), but not text in the middle of a word (`folio` does not find `Portfolio`).
-- Very common words (`the`, `with`, …) are left out of the per-word search, though kept in the whole-query phrase.
+- Very common words (`the`, `with`, …) are left out of the per-word search, though kept in the whole-query phrase. Only the first 12 words of a query are searched, and only a query of up to 8 words is also searched as a phrase, so a pasted paragraph cannot stall the server.
 - A query made only of very common words scores most of the index: about 0.1 to 0.4 s on a 400,000-row index, against tens of milliseconds for ordinary queries.
 - The nudge is added through `ctx.session.hook("context")`; disable it with `"options": { "nudge": false }`. `"debug": true` prints refresh errors to the server log.
 

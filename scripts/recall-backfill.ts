@@ -1,9 +1,12 @@
 #!/usr/bin/env bun
-// One-off (re)build of the recall-lite index from an OpenCode v2 database, opened read-only. Writes only the
-// index file. Resumable and idempotent: each session is one index transaction, and sessions whose indexed
-// `updated` is not older than the database's are skipped. Run with Bun under `ionice -c3 nice`.
+// (Re)build or catch up the recall-lite index from an OpenCode v2 database, opened read-only. Writes only the
+// index file. Resumable and idempotent: each session is one index transaction, and a session is skipped when this
+// script already read it at its current `time_updated` (the `backfilled` column, which the plugin never writes), so
+// a catch-up run with nothing changed only reads the session list. Run with Bun under `nice`.
 //
 //   bun scripts/recall-backfill.ts --db PATH/opencode.db [--index PATH] [--rebuild] [--sleep-ms N]
+//
+// --sleep-ms N pauses N ms after each session it reads, leaving the live server gaps (5 adds ~2 min for 20,000).
 import { Database, constants } from "bun:sqlite"
 import { applySession, defaultIndexPath, openIndex, resetSchema } from "../plugins/opencode-recall-lite/lib.ts"
 
@@ -44,22 +47,30 @@ export async function backfill(options: BackfillOptions) {
   const sessions = source
     .query("SELECT id, title, parent_id, project_id, directory, agent, time_created, time_updated FROM session_v2 ORDER BY time_updated")
     .all() as any[]
-  const indexed = index.query("SELECT updated FROM sessions WHERE id = ?")
+  const indexed = index.query("SELECT backfilled FROM sessions WHERE id = ?")
+  const mark = index.query("UPDATE sessions SET backfilled = ? WHERE id = ?")
   const messages = source.query("SELECT id, type, data FROM session_message WHERE session_id = ? ORDER BY seq")
   const parts = source.query("SELECT type, data FROM session_part WHERE session_id = ? AND message_id = ? ORDER BY ordinal")
   let done = 0
   let skipped = 0
   let rows = 0
+  let bad = 0
   for (const session of sessions) {
-    const current = indexed.get(session.id) as { updated: number } | null
-    if (current && current.updated >= session.time_updated) {
+    const current = indexed.get(session.id) as { backfilled: number } | null
+    if (current && current.backfilled >= session.time_updated) {
       skipped++
       continue
     }
     const hydrated: any[] = []
     for (const row of messages.iterate(session.id) as Iterable<any>) {
-      const own = row.type === "assistant" ? (parts.all(session.id, row.id) as any[]) : []
-      hydrated.push(hydrate(row, own.length ? own.map((part) => ({ ...JSON.parse(part.data), type: part.type })) : undefined))
+      try {
+        const own = row.type === "assistant" ? (parts.all(session.id, row.id) as any[]) : []
+        hydrated.push(hydrate(row, own.length ? own.map((part) => ({ ...JSON.parse(part.data), type: part.type })) : undefined))
+      } catch (error) {
+        // One unreadable row is skipped (and retried by a later run if the session changes), never fatal.
+        bad++
+        log(`skipped message ${row.id} in ${session.id}: ${error instanceof Error ? error.message : String(error)}`)
+      }
     }
     rows += applySession(
       index,
@@ -75,13 +86,14 @@ export async function backfill(options: BackfillOptions) {
       },
       hydrated,
     )
+    mark.run(session.time_updated, session.id)
     done++
     if (done % 500 === 0) log(`progress: ${done} updated, ${skipped} skipped, ${rows} rows, ${Math.round(performance.now() - started)} ms`)
     if (options.sleepMs) await Bun.sleep(options.sleepMs)
   }
   source.close()
   index.close()
-  const result = { sessions: sessions.length, updated: done, skipped, rows, ms: Math.round(performance.now() - started) }
+  const result = { sessions: sessions.length, updated: done, skipped, rows, bad_messages: bad, ms: Math.round(performance.now() - started) }
   log(`done: ${JSON.stringify(result)}`)
   return result
 }

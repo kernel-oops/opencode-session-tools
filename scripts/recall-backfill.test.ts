@@ -1,9 +1,17 @@
 import { Database } from "bun:sqlite"
-import { expect, test } from "bun:test"
+import { afterAll, expect, test } from "bun:test"
 import { dirname, join } from "node:path"
-import { openIndex, recall, recallGet } from "../plugins/opencode-recall-lite/lib.ts"
-import { scratchIndex } from "../plugins/opencode-recall-lite/mock-ctx.ts"
+import { applySession, openIndex, recall, recallGet } from "../plugins/opencode-recall-lite/lib.ts"
+import { removeScratch, scratchIndex } from "../plugins/opencode-recall-lite/mock-ctx.ts"
+import { mkdirSync } from "node:fs"
 import { backfill } from "./recall-backfill.ts"
+
+afterAll(removeScratch)
+
+function scratchSource(index: string) {
+  mkdirSync(dirname(index), { recursive: true })
+  return join(dirname(index), "opencode.db")
+}
 
 // The stored layout the script reads: row data without id/type, assistant parts either inline or in session_part.
 function fixture(path: string) {
@@ -36,7 +44,7 @@ function fixture(path: string) {
 
 test("backfill indexes the stored layout, reruns as a no-op and rebuilds", async () => {
   const index = scratchIndex()
-  const source = join(dirname(index), "opencode.db")
+  const source = scratchSource(index)
   fixture(source).close()
   const lines: string[] = []
   const first = await backfill({ db: source, index, log: (line) => lines.push(line) })
@@ -67,9 +75,39 @@ test("backfill indexes the stored layout, reruns as a no-op and rebuilds", async
 
 test("the source database is opened read-only", async () => {
   const index = scratchIndex()
-  const source = join(dirname(index), "opencode.db")
+  const source = scratchSource(index)
   fixture(source).close()
   const { chmodSync } = await import("node:fs")
   chmodSync(source, 0o444)
   expect((await backfill({ db: source, index, log: () => {} })).updated).toBe(2)
+})
+
+test("a session the plugin refreshed first is still backfilled in full", async () => {
+  const index = scratchIndex()
+  const source = scratchSource(index)
+  fixture(source).close()
+  // The plugin saw only the post-compaction context, with a newer `updated` than the database row.
+  const db = await openIndex(index)
+  applySession(db, { id: "ses_inline", title: "Inline session", created: 1000, updated: 9_999_999 }, [
+    { id: "i3", type: "compaction", status: "completed", summary: "compaction of the platypus work" },
+    { id: "i4", type: "synthetic", text: "subagent report arrives" },
+  ])
+  db.query("UPDATE sessions SET updated = 9999999").run()
+  expect(await backfill({ db: source, index, log: () => {} })).toMatchObject({ updated: 2, skipped: 0 })
+  expect(JSON.parse(recall(db, { query: "platypus" })).hits[0].snippets.join(" ")).toContain("[user] before compaction platypus")
+  expect((db.query("SELECT count(*) AS n FROM doc WHERE rowid >> 20 = (SELECT sid FROM sessions WHERE id = 'ses_inline')").get() as any).n).toBe(5)
+  // A catch-up with nothing changed reads no session.
+  expect(await backfill({ db: source, index, log: () => {} })).toMatchObject({ updated: 0, skipped: 2, rows: 0 })
+  db.close()
+})
+
+test("an unparseable message row is skipped and logged, not fatal", async () => {
+  const index = scratchIndex()
+  const source = scratchSource(index)
+  const live = fixture(source)
+  live.run(`INSERT INTO session_message VALUES ('bad', 'ses_inline', 'user', 9, '{not json')`)
+  live.close()
+  const lines: string[] = []
+  expect(await backfill({ db: source, index, log: (line) => lines.push(line) })).toMatchObject({ updated: 2, rows: 7, bad_messages: 1 })
+  expect(lines.some((line) => line.startsWith("skipped message bad in ses_inline"))).toBe(true)
 })

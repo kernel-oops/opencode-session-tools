@@ -1,15 +1,18 @@
 // Test-only mock of the v2 Promise plugin context surface these plugins use.
-import { mkdtempSync, rmSync } from "node:fs"
+import { rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-/** A fresh scratch index path, so no test ever opens the default (live) index location. */
+// bun test fires no process exit hooks, so test files that open an index call `afterAll(removeScratch)`.
 const scratch: string[] = []
-process.once("exit", () => scratch.forEach((dir) => rmSync(dir, { recursive: true, force: true })))
+/** A fresh scratch index path (its directory is made when the index opens), never the default (live) location. */
 export function scratchIndex() {
-  const dir = mkdtempSync(join(tmpdir(), "recall-test-"))
+  const dir = join(tmpdir(), `recall-test-${process.pid}-${Math.random().toString(36).slice(2)}`)
   scratch.push(dir)
   return join(dir, "recall-index.db")
+}
+export function removeScratch() {
+  for (const dir of scratch.splice(0)) rmSync(dir, { recursive: true, force: true })
 }
 export interface Emitted { type: string; created: number; data: Record<string, unknown> }
 
