@@ -405,13 +405,13 @@ describe("plugin: 100 explicit FYIs cost no prompt or model work", () => {
     if (storage) for (const [key, value] of storage) ctx._store.set(key, value)
     const calls: string[] = []
     const real = ctx.session
-    // Every session API use except reads is counted: prompt, synthetic, generate, compaction, title, hooks...
+    // Every session API use except reads (and the setup-time nudge hook) is counted: prompt, synthetic, generate, compaction, title...
     ctx.session = new Proxy(
       { ...real, prompt: async () => {}, synthetic: async () => {} },
       {
         get(target, name) {
           const value = (target as any)[name]
-          if (typeof value !== "function" || name === "get" || name === "context") return value
+          if (typeof value !== "function" || name === "get" || name === "context" || name === "hook") return value
           return (...args: unknown[]) => {
             calls.push(String(name))
             return value(...args)

@@ -273,6 +273,8 @@ export interface InboxRegistry {
   loaded: boolean
   /** Restore progress kept between bounded chunks. */
   scan?: { phase: number; after?: string; raw: Array<Array<{ key: string; value: unknown }>> }
+  /** Per recipient: the newest original already announced by a turn-start nudge. */
+  nudged?: Map<string, { at: number; ref: string }>
 }
 
 /** A standalone inbox (nothing to restore) is loaded from the start; the digest's shared one starts unloaded. */
@@ -286,6 +288,8 @@ export interface InboxStore {
 export const eventKey = (to: string, ref: string) => `${EVENT_PREFIX}${to}:${ref}`
 export const stateKey = (to: string, ref: string) => `${STATE_PREFIX}${to}:${ref}`
 export const batchKey = (to: string, id: string) => `${BATCH_PREFIX}${to}:${id}`
+/** Not under any restored prefix, so recovery never scans it. */
+export const nudgeKey = (to: string) => `peer:nudge:${to}`
 
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex")
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error))
@@ -605,6 +609,34 @@ export class PeerInbox {
       await this.store.set(stateKey(event.to, event.ref), next)
       entry.disposition = next
     })
+  }
+
+  /**
+   * One short line for the start of a turn: how many pending, never-read originals arrived since the last nudge, and from
+   * whom (titles only, never content). Returns undefined when there are none, or while recovery is incomplete (never waits).
+   * The "nudged up to" marker is kept per session in storage, so the same entries are never announced twice.
+   */
+  async nudge(to: string): Promise<string | undefined> {
+    if (!this.registry.loaded) return undefined
+    const marks = (this.registry.nudged ??= new Map())
+    let mark = marks.get(to)
+    if (!mark) {
+      mark = ((await this.store.get(nudgeKey(to)).catch(() => undefined)) as { at: number; ref: string } | undefined) ?? { at: 0, ref: "" }
+      marks.set(to, mark)
+    }
+    const after = mark
+    const fresh = [...(this.registry.entries.get(to)?.values() ?? [])]
+      .sort(byAge)
+      .filter((entry) => !entry.disposition?.read_at && this.view(entry).status === "pending" && (entry.event.at > after.at || (entry.event.at === after.at && entry.event.ref > after.ref)))
+    if (!fresh.length) return undefined
+    const last = fresh.at(-1)!.event
+    const next = { at: last.at, ref: last.ref }
+    marks.set(to, next)
+    // A failed write only risks announcing the same entries again after a restart.
+    await this.store.set(nudgeKey(to), next).catch(() => {})
+    const titles = [...new Set(fresh.map((entry) => (clip(entry.event.fromTitle ?? entry.event.from) ?? "").replace(/\s+/g, " ").trim()).filter(Boolean))]
+    const from = titles.length ? ` from ${titles.slice(0, 3).join(", ")}${titles.length > 3 ? ` and ${titles.length - 3} more` : ""}` : ""
+    return `${fresh.length} unread peer inbox item${fresh.length === 1 ? "" : "s"}${from}: read them with peer_inbox.`
   }
 
   /** The recipient's current view of one stored original, without its text (for a sender's duplicate receipt); undefined while unknown. */
