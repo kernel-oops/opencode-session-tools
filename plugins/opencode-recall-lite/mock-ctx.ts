@@ -1,4 +1,19 @@
 // Test-only mock of the v2 Promise plugin context surface these plugins use.
+import { rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+
+// bun test fires no process exit hooks, so test files that open an index call `afterAll(removeScratch)`.
+const scratch: string[] = []
+/** A fresh scratch index path (its directory is made when the index opens), never the default (live) location. */
+export function scratchIndex() {
+  const dir = join(tmpdir(), `recall-test-${process.pid}-${Math.random().toString(36).slice(2)}`)
+  scratch.push(dir)
+  return join(dir, "recall-index.db")
+}
+export function removeScratch() {
+  for (const dir of scratch.splice(0)) rmSync(dir, { recursive: true, force: true })
+}
 export interface Emitted { type: string; created: number; data: Record<string, unknown> }
 
 export function makeMockCtx(seed: { sessions?: Record<string, any>; messages?: Record<string, any[]>; options?: Record<string, unknown> } = {}) {
@@ -11,7 +26,7 @@ export function makeMockCtx(seed: { sessions?: Record<string, any>; messages?: R
   const ctx = {
     app: { name: "opencode", version: "2.0.3-test", channel: "prod" },
     location: { directory: "/tmp/project-a", project: { id: "proj_a" } },
-    options: seed.options ?? {},
+    options: { indexPath: scratchIndex(), ...seed.options },
     storage: {
       get: async (key: string) => store.get(key),
       set: async (key: string, value: unknown) => void store.set(key, JSON.parse(JSON.stringify(value))),

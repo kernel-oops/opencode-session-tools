@@ -1,39 +1,47 @@
+import type { Database } from "bun:sqlite"
+import { mkdirSync } from "node:fs"
+import { homedir } from "node:os"
+import { dirname, join } from "node:path"
 import {
   boundedJson,
+  classifyEvent,
+  META_KEY,
+  millis,
   sanitise,
-  getSession,
-  listSessions,
-  markStarted,
-  messageText,
-  readMeta,
+  sessionFromCreated,
   sessionFromInfo,
-  startIndexing,
-  upsertSession,
+  subscribeEvents,
   type SessionRecord,
   type StorageLike,
 } from "./session-index.ts"
 
-export const TEXT_PREFIX = "t:"
-export const MAX_SESSION_TEXT_BYTES = 32 * 1024
-export const MAX_MESSAGE_TEXT_BYTES = 2 * 1024
+export const SCHEMA_VERSION = 1
+/** rowid = sid * ROWS_PER_SESSION + n; n = 0 is the title row. */
+export const ROWS_PER_SESSION = 1_048_576
+export const MAX_ROW_BYTES = 64 * 1024
 export const MAX_OUTPUT_BYTES = 24 * 1024
 export const DEFAULT_LIMIT = 8
 export const MAX_LIMIT = 20
 export const MAX_GET_BYTES = 48 * 1024
+const CANDIDATE_ROWS = 500
+export const MAX_QUERY_WORDS = 12
+const MAX_PHRASE_WORDS = 8
+const SNIPPETS_PER_HIT = 3
+/** Title, summary, body. As a bm25() call: `rank MATCH` measured ~1.6x slower on a 360k-row index. */
+const WEIGHTS = "bm25(doc, 8.0, 4.0, 1.0)"
 
 export const NUDGE =
-  "[recall-nudge] For finding, recovering, summarising or verifying historical conversation content, decisions, commands, prior fixes or session history, call `recall` first and drill into a hit with `recall_get`; do not guess from memory. Use `opencode_meta` for exact current session metadata, relations and statistics. The recall index only covers sessions seen since the plugin started indexing."
-
-export interface TextDoc {
-  updated: number
-  text: string
-  /** Older messages were left out, or a message was clipped. */
-  truncated?: boolean
-}
+  "[recall-nudge] For finding, recovering, summarising or verifying historical conversation content, decisions, commands, prior fixes or session history, call `recall` first and drill into a hit with `recall_get`; do not guess from memory. Use `opencode_meta` for exact current session metadata, relations and statistics."
 
 export interface SessionApiLike {
   get(input: { sessionID: string }): Promise<unknown>
   context(input: { sessionID: string }): Promise<unknown>
+}
+
+export type RowKind = "title" | "summary" | "compaction" | "user" | "assistant" | "synthetic"
+export interface IndexRow {
+  kind: RowKind
+  text: string
 }
 
 function clipBytes(value: string, maxBytes: number): string {
@@ -41,71 +49,167 @@ function clipBytes(value: string, maxBytes: number): string {
   return `${Buffer.from(value).subarray(0, maxBytes).toString("utf8")}…`
 }
 
+const nonEmpty = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0
+
 /**
- * Build the bounded text document for a session from its context messages: the newest lines that fit in
- * MAX_SESSION_TEXT_BYTES (always at least the newest one, clipped). Walks backwards from the newest message
- * and stops once the budget is spent, so the cost is bounded by the budget, not the session's length. (It
- * used to join every line and drop the oldest one at a time, which is quadratic: on a 4,700-message session
- * that blocked the server's event loop for ~20 s whenever the session settled.)
+ * The rows one context message contributes: user, assistant and synthetic text, each completed compress call's
+ * summaries and a completed core compaction's summary. Tool calls, reasoning and system notices give nothing.
  */
-export function buildTextDoc(
-  messages: unknown[],
-  updated: number,
-  maxBytes = MAX_SESSION_TEXT_BYTES,
-  maxMessageBytes = MAX_MESSAGE_TEXT_BYTES,
-): TextDoc {
-  const kept: string[] = []
-  let bytes = 0
-  let truncated = false
-  for (let index = messages.length - 1; index >= 0; index--) {
-    const entry = messageText(messages[index])
-    if (!entry) continue
-    const body = entry.text.replace(/\s+/g, " ").trim()
-    const line = `[${entry.role}] ${clipBytes(body, maxMessageBytes)}`
-    const size = Buffer.byteLength(line) + (kept.length > 0 ? 1 : 0)
-    if (kept.length > 0 && bytes + size > maxBytes) {
-      truncated = true
-      break
+export function indexRows(message: any): IndexRow[] {
+  if (!message || typeof message !== "object") return []
+  const rows: IndexRow[] = []
+  const add = (kind: RowKind, text: string) => rows.push({ kind, text: clipBytes(text, MAX_ROW_BYTES) })
+  const type = message.type
+  if ((type === "user" || type === "synthetic") && nonEmpty(message.text)) add(type, message.text)
+  if (type === "compaction" && message.status === "completed" && nonEmpty(message.summary)) add("compaction", message.summary)
+  if (type === "assistant" && Array.isArray(message.content)) {
+    const text = message.content.filter((part: any) => part?.type === "text" && nonEmpty(part.text)).map((part: any) => part.text)
+    if (text.length) add("assistant", text.join("\n"))
+    for (const part of message.content) {
+      if (part?.type !== "tool" || part.name !== "compress" || part.state?.status !== "completed") continue
+      const input = part.state.input
+      const topic = nonEmpty(input?.topic) ? `${input.topic}: ` : ""
+      for (const entry of Array.isArray(input?.content) ? input.content : []) {
+        if (nonEmpty(entry?.summary)) add("summary", topic + entry.summary)
+      }
     }
-    if (Buffer.byteLength(body) > maxMessageBytes) truncated = true
-    kept.push(line)
-    bytes += size
   }
-  const joined = kept.reverse().join("\n")
-  if (Buffer.byteLength(joined) > maxBytes) truncated = true
-  return { updated, text: clipBytes(joined, maxBytes), ...(truncated ? { truncated } : {}) }
+  return rows
 }
 
-/** Refresh one session's record and text document from the live session API. */
-export async function refreshSession(
-  sessions: SessionApiLike,
-  storage: StorageLike,
-  sessionID: string,
-  now = Date.now(),
-): Promise<SessionRecord | undefined> {
-  return (await refresh(sessions, storage, sessionID, now))?.record
+export function defaultIndexPath(env = process.env): string {
+  if (env.OPENCODE_DB) return join(dirname(env.OPENCODE_DB), "plugin", "recall-index.db")
+  return join(env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "opencode", "plugin", "recall-index.db")
 }
 
-/** As refreshSession, also returning the context messages it read. */
-async function refresh(
-  sessions: SessionApiLike,
-  storage: StorageLike,
-  sessionID: string,
-  now = Date.now(),
-): Promise<{ record: SessionRecord; messages: unknown[] } | undefined> {
-  const info = await sessions.get({ sessionID }).catch(() => undefined)
-  const record = sessionFromInfo(info, now)
-  if (!record) return undefined
-  const stored = await upsertSession(storage, record)
+/** Drop and recreate the tables in place (open handles stay valid). */
+export function resetSchema(db: Database, force = false) {
+  db.transaction(() => {
+    // Re-checked inside the write lock: another instance may have just created it.
+    if (!force && (db.query("PRAGMA user_version").get() as any).user_version === SCHEMA_VERSION) return
+    db.run("DROP TABLE IF EXISTS doc")
+    db.run("DROP TABLE IF EXISTS seen")
+    db.run("DROP TABLE IF EXISTS sessions")
+    db.run(`CREATE TABLE sessions (
+      sid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE,
+      title TEXT, parent_id TEXT, project_id TEXT, directory TEXT, agent TEXT,
+      created INTEGER NOT NULL, updated INTEGER NOT NULL, n INTEGER NOT NULL DEFAULT 0,
+      backfilled INTEGER NOT NULL DEFAULT 0)`)
+    db.run("CREATE INDEX sessions_updated ON sessions (updated)")
+    db.run("CREATE TABLE seen (sid INTEGER NOT NULL, msg TEXT NOT NULL, PRIMARY KEY (sid, msg)) WITHOUT ROWID")
+    db.run(`CREATE VIRTUAL TABLE doc USING fts5 (title, summary, body, kind UNINDEXED,
+      tokenize = 'porter unicode61 remove_diacritics 2')`)
+    db.run(`PRAGMA user_version = ${SCHEMA_VERSION}`)
+  }).immediate()
+}
+
+/** Open (creating if needed) the index file. A missing or different schema version is recreated empty. */
+export async function openIndex(path: string): Promise<Database> {
+  const { Database } = await import("bun:sqlite")
+  mkdirSync(dirname(path), { recursive: true })
+  const db = new Database(path, { create: true })
+  try {
+    db.run("PRAGMA busy_timeout = 2000")
+    db.run("PRAGMA journal_mode = WAL")
+    db.run("PRAGMA synchronous = NORMAL")
+    if ((db.query("PRAGMA user_version").get() as any).user_version !== SCHEMA_VERSION) resetSchema(db)
+    return db
+  } catch (error) {
+    db.close()
+    throw error
+  }
+}
+
+const range = (sid: number) => [sid * ROWS_PER_SESSION, sid * ROWS_PER_SESSION + ROWS_PER_SESSION - 1] as const
+
+function insertRow(db: Database, rowid: number, row: IndexRow) {
+  const column = row.kind === "title" ? 0 : row.kind === "summary" || row.kind === "compaction" ? 1 : 2
+  const values: (string | null)[] = [null, null, null]
+  values[column] = row.text
+  db.query("INSERT INTO doc (rowid, title, summary, body, kind) VALUES (?, ?, ?, ?, ?)").run(rowid, ...values, row.kind)
+}
+
+/** Insert or update the session row and its title row. Call inside a transaction. Returns the sid. */
+function upsertSessionRow(db: Database, record: Partial<SessionRecord> & { id: string }): number {
+  const existing = db.query("SELECT sid, title FROM sessions WHERE id = ?").get(record.id) as { sid: number; title: string | null } | null
+  const now = Date.now()
+  if (!existing) {
+    db.query(
+      "INSERT INTO sessions (id, title, parent_id, project_id, directory, agent, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    ).run(record.id, record.title ?? null, record.parentID ?? null, record.projectID ?? null, record.directory ?? null, record.agent ?? null, record.created ?? now, record.updated ?? record.created ?? now)
+  } else {
+    db.query(
+      `UPDATE sessions SET title = coalesce(?, title), parent_id = coalesce(?, parent_id), project_id = coalesce(?, project_id),
+        directory = coalesce(?, directory), agent = coalesce(?, agent), updated = max(updated, ?) WHERE sid = ?`,
+    ).run(record.title ?? null, record.parentID ?? null, record.projectID ?? null, record.directory ?? null, record.agent ?? null, record.updated ?? 0, existing.sid)
+  }
+  const sid = existing?.sid ?? (db.query("SELECT sid FROM sessions WHERE id = ?").get(record.id) as { sid: number }).sid
+  if (record.title !== undefined && record.title !== existing?.title) {
+    db.query("DELETE FROM doc WHERE rowid = ?").run(range(sid)[0])
+    insertRow(db, range(sid)[0], { kind: "title", text: record.title })
+  }
+  return sid
+}
+
+/**
+ * Index the messages of one session that are not yet in `seen`, in one synchronous write transaction (no await
+ * inside, so writers in this process never interleave; `seen` makes repeats and stale snapshots write nothing).
+ * Every message is checked, not just the tail, so one that completes late (a compaction) is still picked up. A final
+ * assistant message that has not completed is skipped and not marked seen. Returns the number of rows added.
+ */
+export function applySession(db: Database, record: SessionRecord, messages: unknown[]): number {
+  return db.transaction(() => {
+    const sid = upsertSessionRow(db, record)
+    let n = (db.query("SELECT n FROM sessions WHERE sid = ?").get(sid) as { n: number }).n
+    const start = n
+    const seen = db.query("SELECT 1 FROM seen WHERE sid = ? AND msg = ?")
+    for (let index = 0; index < messages.length; index++) {
+      const message = messages[index] as any
+      const id = typeof message?.id === "string" ? message.id : undefined
+      if (!id || seen.get(sid, id)) continue
+      if (index === messages.length - 1 && message.type === "assistant" && millis(message.time?.completed) === undefined) continue
+      const rows = indexRows(message)
+      if (rows.length === 0) continue
+      // shortcut: a session stops gaining rows past 2^20 (largest today ~37k messages); widen the rowid split then.
+      if (n + rows.length >= ROWS_PER_SESSION) break
+      for (const row of rows) insertRow(db, range(sid)[0] + ++n, row)
+      db.query("INSERT INTO seen (sid, msg) VALUES (?, ?)").run(sid, id)
+    }
+    if (n !== start) db.query("UPDATE sessions SET n = ? WHERE sid = ?").run(n, sid)
+    return n - start
+  }).immediate()
+}
+
+export function deleteSession(db: Database, id: string) {
+  db.transaction(() => {
+    const row = db.query("SELECT sid FROM sessions WHERE id = ?").get(id) as { sid: number } | null
+    if (!row) return
+    db.query("DELETE FROM doc WHERE rowid BETWEEN ? AND ?").run(...range(row.sid))
+    db.query("DELETE FROM seen WHERE sid = ?").run(row.sid)
+    db.query("DELETE FROM sessions WHERE sid = ?").run(row.sid)
+  }).immediate()
+}
+
+/** Bring one session up to date from the live session API. Returns false when the session is unknown. */
+export async function refreshSession(db: Database, sessions: SessionApiLike, sessionID: string): Promise<boolean> {
+  const record = sessionFromInfo(await sessions.get({ sessionID }).catch(() => undefined))
+  if (!record) return false
   const context = await sessions.context({ sessionID }).catch(() => [])
-  const messages = Array.isArray(context) ? context : []
-  await storage.set(TEXT_PREFIX + sessionID, buildTextDoc(messages, stored.updated))
-  return { record: stored, messages }
+  applySession(db, record, Array.isArray(context) ? context : [])
+  return true
 }
 
-export async function getTextDoc(storage: StorageLike, sessionID: string): Promise<TextDoc | undefined> {
-  const value = await storage.get(TEXT_PREFIX + sessionID)
-  return value && typeof value === "object" && typeof (value as TextDoc).text === "string" ? (value as TextDoc) : undefined
+/** Apply one server event to the index. */
+export async function handleEvent(db: Database, sessions: SessionApiLike, event: any): Promise<void> {
+  const { kind, sessionID } = classifyEvent(event)
+  if (!sessionID || kind === "other") return
+  if (kind === "created") {
+    const record = sessionFromCreated(event)
+    if (record) db.transaction(() => upsertSessionRow(db, record)).immediate()
+  } else if (kind === "renamed") {
+    if (typeof event.data?.title === "string") db.transaction(() => upsertSessionRow(db, { id: sessionID, title: event.data.title })).immediate()
+  } else if (kind === "deleted") deleteSession(db, sessionID)
+  else await refreshSession(db, sessions, sessionID)
 }
 
 export interface RecallArgs {
@@ -128,60 +232,63 @@ export interface RecallHit {
   snippets: string[]
 }
 
-export function terms(query: string): string[] {
-  return Array.from(new Set(query.toLowerCase().split(/\s+/).filter((term) => term.length > 1)))
+const quote = (value: string) => `"${value.replace(/"/g, '""')}"`
+
+// Words in nearly every row: as separate OR clauses they make each query score most of the index (~10x slower at
+// 400k rows) for almost no BM25 weight. A short query keeps them in its whole-query phrase.
+const STOPWORDS = new Set(
+  "a an and are as at be but by can do for from has have he i if in is it its no not of on or our she so than that the their them then there these they this to was we were what when which who will with you your".split(" "),
+)
+
+/** Searchable words: 2+ characters with a letter or digit, deduplicated, at most MAX_QUERY_WORDS. */
+function words(query: string): string[] {
+  const all = query.split(/\s+/).filter((word) => word.length > 1 && /[\p{L}\p{N}]/u.test(word))
+  return Array.from(new Set(all)).slice(0, MAX_QUERY_WORDS)
 }
 
-function countOccurrences(haystack: string, needle: string, cap: number): number {
-  let count = 0
-  let index = 0
-  while (count < cap) {
-    index = haystack.indexOf(needle, index)
-    if (index < 0) break
-    count += 1
-    index += needle.length
-  }
-  return count
+/** The words searched on their own: stopwords dropped unless that is all there is. */
+export function queryWords(query: string): string[] {
+  const all = words(query)
+  const content = all.filter((word) => !STOPWORDS.has(word.toLowerCase()))
+  return content.length ? content : all
 }
 
-export function score(record: SessionRecord, doc: TextDoc | undefined, query: string): { score: number; snippets: string[] } {
-  const words = terms(query)
-  if (words.length === 0) return { score: 0, snippets: [] }
-  const title = (record.title ?? "").toLowerCase()
-  const body = (doc?.text ?? "").toLowerCase()
-  let total = 0
-  const phrase = query.trim().toLowerCase()
-  if (phrase.length > 1) {
-    if (title.includes(phrase)) total += 8
-    if (body.includes(phrase)) total += 5
+/**
+ * An FTS5 query from free text: every word is quoted (so nothing typed is FTS syntax), words of 3+ characters
+ * are prefix matches, and a short query is also added as a phrase; any clause may match. Long queries are cut to
+ * their first MAX_QUERY_WORDS words: each clause scores every row it matches, so a pasted paragraph would stall the
+ * server's event loop for seconds. Empty when nothing is searchable.
+ */
+export function ftsQuery(query: string): string {
+  const clauses = queryWords(query).map((word) => (word.length >= 3 ? `${quote(word)}*` : quote(word)))
+  const all = query.split(/\s+/).filter((word) => word.length > 1 && /[\p{L}\p{N}]/u.test(word))
+  if (all.length > 1 && all.length <= MAX_PHRASE_WORDS) clauses.push(quote(all.join(" ")))
+  return clauses.join(" OR ")
+}
+
+const oneLine = (value: string) => value.replace(/\s+/g, " ").trim()
+
+/**
+ * About `width` characters of `flat` around the first occurrence of the query, else of its longest word; undefined
+ * when neither occurs (a stemmed match).
+ */
+function excerpt(flat: string, query: string, width: number): string | undefined {
+  const lower = flat.toLowerCase()
+  const needles = [query.toLowerCase(), ...queryWords(query).map((word) => word.toLowerCase()).sort((a, b) => b.length - a.length)]
+  for (const needle of needles) {
+    const at = lower.indexOf(needle)
+    if (at < 0) continue
+    const start = Math.max(0, Math.min(at - Math.floor((width - needle.length) / 2), flat.length - width))
+    const end = Math.min(flat.length, start + width)
+    return `${start > 0 ? "…" : ""}${flat.slice(start, end)}${end < flat.length ? "…" : ""}`
   }
-  for (const word of words) {
-    if (title.includes(word)) total += 3
-    total += Math.min(countOccurrences(body, word, 20), 20)
-  }
-  const snippets: string[] = []
-  if (doc?.text && total > 0) {
-    const original = doc.text
-    const lower = body
-    const seen = new Set<number>()
-    for (const word of [phrase, ...words]) {
-      if (snippets.length >= 3 || word.length < 2) continue
-      let from = 0
-      while (snippets.length < 3) {
-        const at = lower.indexOf(word, from)
-        if (at < 0) break
-        const bucket = Math.floor(at / 160)
-        if (!seen.has(bucket)) {
-          seen.add(bucket)
-          const start = Math.max(0, at - 80)
-          const end = Math.min(original.length, at + word.length + 80)
-          snippets.push(`${start > 0 ? "…" : ""}${original.slice(start, end).replace(/\n/g, " ")}${end < original.length ? "…" : ""}`)
-        }
-        from = at + word.length
-      }
-    }
-  }
-  return { score: total, snippets }
+  return undefined
+}
+
+/** About 160 characters of a row around the query, else its start. */
+export function snippetOf(text: string, query: string): string {
+  const flat = oneLine(text)
+  return excerpt(flat, query, 160) ?? (flat.length > 160 ? `${flat.slice(0, 160)}…` : flat)
 }
 
 export function validateRecallArgs(args: unknown): RecallArgs {
@@ -207,42 +314,62 @@ export function validateRecallArgs(args: unknown): RecallArgs {
   }
 }
 
-export async function recall(storage: StorageLike, rawArgs: unknown, now = Date.now()): Promise<string> {
+export function recall(db: Database, rawArgs: unknown, now = Date.now()): string {
   const args = validateRecallArgs(rawArgs)
-  const cutoff = args.days ? now - args.days * 86_400_000 : undefined
-  const records = (await listSessions(storage)).filter(
-    (record) =>
-      (!args.directory || record.directory === args.directory) &&
-      (!args.project || record.projectID === args.project) &&
-      (cutoff === undefined || record.updated >= cutoff),
-  )
-  const hits: RecallHit[] = []
-  for (const record of records) {
-    const doc = await getTextDoc(storage, record.id)
-    const result = score(record, doc, args.query)
-    if (result.score <= 0) continue
-    hits.push({
-      session_id: record.id,
-      title: record.title,
-      directory: record.directory,
-      project_id: record.projectID,
-      parent_id: record.parentID,
-      agent: record.agent,
-      updated: new Date(record.updated).toISOString(),
-      score: result.score,
-      snippets: result.snippets,
+  const match = ftsQuery(args.query)
+  const filters: string[] = []
+  const params: (string | number)[] = [match]
+  if (args.directory) filters.push("s.directory = ?"), params.push(args.directory)
+  if (args.project) filters.push("s.project_id = ?"), params.push(args.project)
+  if (args.days) filters.push("s.updated >= ?"), params.push(now - args.days * 86_400_000)
+  // bm25() cannot run under GROUP BY, so take the best rows and group by session here. Snippets are cut in
+  // JavaScript from the few rows shown: snippet() re-runs the prefix query per row, ~50 ms each at 400k rows.
+  const rows = match
+    ? (db
+        .query(
+          `SELECT doc.rowid AS rowid, ${WEIGHTS} AS bm, s.id, s.title, s.directory, s.project_id, s.parent_id, s.agent, s.updated
+           FROM doc JOIN sessions s ON s.sid = (doc.rowid >> 20)
+           WHERE doc MATCH ? ${filters.map((filter) => `AND ${filter}`).join(" ")}
+           ORDER BY bm LIMIT ${CANDIDATE_ROWS}`,
+        )
+        .all(...params) as any[])
+    : []
+  const hits = new Map<string, RecallHit & { rowids: number[] }>()
+  for (const row of rows) {
+    const hit = hits.get(row.id)
+    if (hit) {
+      if (hit.rowids.length < SNIPPETS_PER_HIT) hit.rowids.push(row.rowid)
+      continue
+    }
+    hits.set(row.id, {
+      session_id: row.id,
+      title: row.title ?? undefined,
+      directory: row.directory ?? undefined,
+      project_id: row.project_id ?? undefined,
+      parent_id: row.parent_id ?? undefined,
+      agent: row.agent ?? undefined,
+      updated: new Date(row.updated).toISOString(),
+      score: Math.round(-row.bm * 1000) / 1000,
+      snippets: [],
+      rowids: [row.rowid],
     })
   }
-  hits.sort((a, b) => b.score - a.score || b.updated.localeCompare(a.updated))
-  const meta = await readMeta(storage)
+  const ranked = [...hits.values()].sort((a, b) => b.score - a.score || b.updated.localeCompare(a.updated))
+  const shown = ranked.slice(0, args.limit)
+  const text = db.query("SELECT kind, coalesce(title, summary, body, '') AS text FROM doc WHERE rowid = ?")
+  for (const hit of shown) {
+    for (const rowid of hit.rowids) {
+      const row = text.get(rowid) as { kind: string; text: string } | null
+      if (row) hit.snippets.push(`[${row.kind}] ${snippetOf(row.text, args.query)}`)
+    }
+  }
   return boundedJson(
     {
       query: args.query,
-      indexed_sessions: records.length,
-      index_since: meta ? new Date(meta.started).toISOString() : null,
-      hits: hits.slice(0, args.limit),
-      truncated: hits.length > args.limit,
-      note: "Only sessions seen since indexing started are searchable; drill into a hit with recall_get.",
+      indexed_sessions: (db.query("SELECT count(*) AS n FROM sessions").get() as { n: number }).n,
+      hits: shown.map(({ rowids: _, ...hit }) => hit),
+      truncated: ranked.length > args.limit,
+      note: "Drill into a hit with recall_get (pass query to see the matching part).",
     },
     MAX_OUTPUT_BYTES,
   )
@@ -251,6 +378,7 @@ export async function recall(storage: StorageLike, rawArgs: unknown, now = Date.
 export interface RecallGetArgs {
   session_id: string
   max_chars?: number
+  query?: string
 }
 
 export function validateGetArgs(args: unknown): RecallGetArgs {
@@ -262,39 +390,86 @@ export function validateGetArgs(args: unknown): RecallGetArgs {
   ) {
     throw new Error(`max_chars must be an integer from 200 to ${MAX_GET_BYTES}`)
   }
-  return { session_id: input.session_id, max_chars: (input.max_chars as number | undefined) ?? 12_000 }
+  if (input.query !== undefined && (typeof input.query !== "string" || input.query.trim().length === 0)) throw new Error("query must be a non-empty string")
+  return { session_id: input.session_id, max_chars: (input.max_chars as number | undefined) ?? 12_000, query: (input.query as string | undefined)?.trim() }
 }
 
-export async function recallGet(sessions: SessionApiLike, storage: StorageLike, rawArgs: unknown): Promise<string> {
+/**
+ * The transcript around one row: that row, then rows either side (alternating, nearest first) while they fit in
+ * maxChars. Always at least the centre row. Returns the lines oldest first and whether anything was left out.
+ */
+function window(db: Database, sid: number, centre: number, maxChars: number): { lines: string[]; truncated: boolean } {
+  const [lo, hi] = range(sid)
+  const line = (row: any) => `[${row.kind}] ${oneLine(row.summary ?? row.body ?? "")}`
+  const columns = "SELECT rowid, kind, summary, body FROM doc"
+  const centreRow = db.query(`${columns} WHERE rowid = ?`).get(centre)
+  const before = db.query(`${columns} WHERE rowid > ? AND rowid < ? ORDER BY rowid DESC`).iterate(lo, centre)[Symbol.iterator]()
+  const after = db.query(`${columns} WHERE rowid > ? AND rowid <= ? ORDER BY rowid`).iterate(centre, hi)[Symbol.iterator]()
+  const older: string[] = []
+  const newer: string[] = []
+  let used = centreRow ? line(centreRow).length : 0
+  let truncated = false
+  const open = [true, true]
+  while (open[0] || open[1]) {
+    for (const side of [0, 1]) {
+      if (!open[side]) continue
+      const next = (side === 0 ? before : after).next()
+      if (next.done) {
+        open[side] = false
+        continue
+      }
+      const text = line(next.value)
+      if (used + text.length + 1 > maxChars) {
+        open[side] = false
+        truncated = true
+        continue
+      }
+      used += text.length + 1
+      ;(side === 0 ? older : newer).push(text)
+    }
+  }
+  before.return?.()
+  after.return?.()
+  return { lines: [...older.reverse(), ...(centreRow ? [line(centreRow)] : []), ...newer], truncated }
+}
+
+export async function recallGet(db: Database, sessions: SessionApiLike, rawArgs: unknown): Promise<string> {
   const args = validateGetArgs(rawArgs)
-  const live = await refresh(sessions, storage, args.session_id)
-  const record = live?.record ?? (await getSession(storage, args.session_id))
+  await refreshSession(db, sessions, args.session_id).catch(() => false)
+  const record = db.query("SELECT * FROM sessions WHERE id = ?").get(args.session_id) as any
   if (!record) throw new Error(`session not found: ${args.session_id}`)
-  // Built from the live context with the whole budget available to one message, so the newest message
-  // (a worker's latest report) comes back complete. The stored 32 KiB search document is the fallback.
-  const doc = live?.messages.length
-    ? buildTextDoc(live.messages, record.updated, MAX_GET_BYTES, MAX_GET_BYTES)
-    : await getTextDoc(storage, args.session_id)
-  const text = doc?.text ?? ""
+  const [lo, hi] = range(record.sid)
+  const match = args.query ? ftsQuery(args.query) : ""
+  const best = match
+    ? (db.query(`SELECT rowid, ${WEIGHTS} AS bm FROM doc WHERE doc MATCH ? AND rowid > ? AND rowid <= ? ORDER BY bm LIMIT 1`).get(match, lo, hi) as { rowid: number } | null)
+    : null
+  const newest = db.query("SELECT max(rowid) AS rowid FROM doc WHERE rowid > ? AND rowid <= ?").get(lo, hi) as { rowid: number | null }
+  const centre = best?.rowid ?? newest.rowid
+  const { lines, truncated } = centre ? window(db, record.sid, centre, args.max_chars!) : { lines: [], truncated: false }
+  const text = lines.join("\n")
   const session = sanitise({
     id: record.id,
-    title: record.title,
-    directory: record.directory,
-    project_id: record.projectID,
-    parent_id: record.parentID,
-    agent: record.agent,
+    title: record.title ?? undefined,
+    directory: record.directory ?? undefined,
+    project_id: record.project_id ?? undefined,
+    parent_id: record.parent_id ?? undefined,
+    agent: record.agent ?? undefined,
     created: new Date(record.created).toISOString(),
     updated: new Date(record.updated).toISOString(),
   })
-  // Not boundedJson: it clips every string to its first 8 KiB, which returned the oldest part of the
-  // window and dropped the newest. Instead keep the whole reply within the old bound by dropping the oldest text.
+  // Not boundedJson: it clips every string to its first 8 KiB. Text longer than max_chars (a long centre row) is cut
+  // around the match when there is one, else from its start, which keeps the newest text of a tail. Multi-byte
+  // text is then trimmed to the byte bound.
   const render = (transcript: string) =>
     JSON.stringify(
-      { session, transcript, transcript_truncated: transcript.length < text.length || doc?.truncated === true },
+      { session, ...(args.query ? { query_matched: Boolean(best) } : {}), transcript, transcript_truncated: truncated || transcript !== text },
       null,
       2,
     )
-  const clipped = text.length > args.max_chars! ? `…${text.slice(text.length - args.max_chars!)}` : text
+  const clipped =
+    text.length <= args.max_chars!
+      ? text
+      : ((best && excerpt(text, args.query!, args.max_chars! - 2)) ?? `…${text.slice(text.length - args.max_chars!)}`)
   let output = render(clipped)
   const excess = Buffer.byteLength(output) - (MAX_GET_BYTES + 2048)
   // Each dropped character removes at least one output byte; +4 also covers re-adding the 3-byte ellipsis.
@@ -305,7 +480,7 @@ export async function recallGet(sessions: SessionApiLike, storage: StorageLike, 
 export const RECALL_INPUT = {
   type: "object",
   properties: {
-    query: { type: "string", description: "Words or a phrase to search for in session titles and transcripts." },
+    query: { type: "string", description: "Words or a phrase to search for in session titles, transcripts and summaries." },
     directory: { type: "string", description: "Only sessions whose location directory equals this absolute path." },
     project: { type: "string", description: "Only sessions with this project ID." },
     days: { type: "integer", minimum: 1, maximum: 3650, description: "Only sessions updated within this many days." },
@@ -319,7 +494,8 @@ export const RECALL_GET_INPUT = {
   type: "object",
   properties: {
     session_id: { type: "string", description: "Session ID from a recall hit." },
-    max_chars: { type: "integer", minimum: 200, maximum: MAX_GET_BYTES, description: "Transcript tail size (default 12000)." },
+    max_chars: { type: "integer", minimum: 200, maximum: MAX_GET_BYTES, description: "Transcript size (default 12000)." },
+    query: { type: "string", description: "Return the part of the transcript around the best match for these words instead of the newest part." },
   },
   required: ["session_id"],
   additionalProperties: false,
@@ -328,42 +504,85 @@ export const RECALL_GET_INPUT = {
 export interface RecallPluginOptions {
   nudge?: boolean
   debug?: boolean
+  /** Absolute path of the index file; default beside $OPENCODE_DB, in plugin/recall-index.db. */
+  indexPath?: string
+  /** Remove the 0.2 KV index from this plugin's storage. */
+  clearLegacy?: boolean
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+/**
+ * shortcut: one-off removal of the 0.2 KV index (t:, s:, meta keys) in paced pages; delete in the next release.
+ * `shared` (the combined npm entry) keeps s: and meta, which opencode-meta owns there. The meta key goes last,
+ * so an interrupted run resumes.
+ */
+export async function clearLegacy(storage: StorageLike, shared = false, pauseMs = 100): Promise<number> {
+  let removed = 0
+  for (const prefix of shared ? ["t:"] : ["t:", "s:"]) {
+    for (;;) {
+      const page = await storage.scan({ prefix, limit: 200 })
+      if (page.entries.length === 0) break
+      for (const entry of page.entries) await storage.remove(entry.key)
+      removed += page.entries.length
+      await sleep(pauseMs)
+    }
+  }
+  if (!shared && (await storage.get(META_KEY)) !== undefined) {
+    await storage.remove(META_KEY)
+    removed += 1
+  }
+  return removed
 }
 
 /** Wire the index, tools and nudge onto a v2 plugin context. Returns the cleanup function. */
-export async function setupRecall(ctx: any): Promise<() => void> {
+export async function setupRecall(ctx: any, setup: { shared?: boolean } = {}): Promise<() => void> {
   const options = (ctx.options ?? {}) as RecallPluginOptions
-  const storage = ctx.storage as StorageLike
   const sessions = ctx.session as SessionApiLike
   const log = (message: string, extra?: unknown) => {
     if (options.debug) console.error(`[opencode-recall-lite] ${message}`, extra ?? "")
   }
-  await markStarted(storage)
-  const stop = startIndexing(ctx.event, storage, {
-    onSettled: async (sessionID) => {
-      await refreshSession(sessions, storage, sessionID)
-      log("refreshed", sessionID)
-    },
-    onError: (error) => log("index error", error),
-  })
+  let db: Database | undefined
+  let unavailable = ""
+  try {
+    db = await openIndex(options.indexPath ?? defaultIndexPath())
+  } catch (error) {
+    unavailable = `recall index unavailable: ${error instanceof Error ? error.message : String(error)}`
+    console.error(`[opencode-recall-lite] ${unavailable}`)
+  }
+  const stop = db
+    ? subscribeEvents(ctx.event, (event) => handleEvent(db!, sessions, event), (error) => log("index error", error))
+    : () => {}
+  if (options.clearLegacy) {
+    // One run per server process, however many location instances load.
+    const global = globalThis as { __recallLegacyClear?: Promise<unknown> }
+    global.__recallLegacyClear ??= clearLegacy(ctx.storage as StorageLike, setup.shared)
+      .then((removed) => console.error(`[opencode-recall-lite] legacy index cleared: ${removed} keys`))
+      .catch((error) => {
+        global.__recallLegacyClear = undefined
+        console.error("[opencode-recall-lite] legacy clear failed", error)
+      })
+  }
   await ctx.tool.transform((editor: any) => {
     editor.add({
       name: "recall",
       description:
-        "Search previously seen OpenCode sessions (titles and transcripts, across projects on this server) for words or a phrase. Returns ranked hits with snippets; drill into one with recall_get.",
+        "Search all OpenCode sessions on this server (titles, transcripts, and compress and compaction summaries) for words or a phrase. Returns ranked hits with snippets; drill into one with recall_get.",
       input: RECALL_INPUT,
       options: { codemode: false },
       execute: async (input: unknown, context: any) => {
-        if (context?.sessionID) await refreshSession(sessions, storage, context.sessionID).catch(() => undefined)
-        return { content: await recall(storage, input) }
+        if (!db) return { content: unavailable }
+        if (context?.sessionID) await refreshSession(db, sessions, context.sessionID).catch(() => false)
+        return { content: recall(db, input) }
       },
     })
     editor.add({
       name: "recall_get",
-      description: "Return the bounded transcript tail and metadata of one previously seen session, by session ID.",
+      description:
+        "Return the bounded transcript and metadata of one session by ID: its newest part, or with query the part around the best match.",
       input: RECALL_GET_INPUT,
       options: { codemode: false },
-      execute: async (input: unknown) => ({ content: await recallGet(sessions, storage, input) }),
+      execute: async (input: unknown) => ({ content: db ? await recallGet(db, sessions, input) : unavailable }),
     })
     log("tools registered", editor.list?.().map((tool: any) => tool.id))
   })
@@ -374,5 +593,8 @@ export async function setupRecall(ctx: any): Promise<() => void> {
       system.push({ type: "text", text: NUDGE })
     })
   }
-  return () => stop()
+  return () => {
+    stop()
+    db?.close()
+  }
 }

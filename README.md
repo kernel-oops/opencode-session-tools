@@ -11,7 +11,7 @@ Session tools for [OpenCode](https://opencode.ai) **2.2**, as two local plugins 
   - `recall` / `recall_get`: search earlier sessions across projects, and read one back.
   - A short system reminder to search history before answering questions about it.
 
-Both plugins use only OpenCode's public plugin API and are checked against the published `@opencode/plugin` 2.2.0. They share a small session index, kept in plugin storage, which is built from session events.
+Both plugins use only OpenCode's public plugin API and are checked against the published `@opencode/plugin` 2.2.0. `opencode-meta` keeps a small session index in plugin storage, built from session events. `recall-lite` keeps a full-text index of all history in its own SQLite file (FTS5); load existing history into it once with `scripts/recall-backfill.ts` (see its README).
 
 ## Install
 
@@ -37,10 +37,10 @@ Optionally, allow the tools without a permission prompt in `opencode.json`:
 
 ## Limits
 
-- The index only covers sessions seen since the plugins first ran. Plugins get live events, not history. Tools can still address any session directly by ID.
-- `recall` ranks by term matches in titles and transcripts; it is not semantic search.
+- `opencode-meta`'s index only covers sessions seen since it first ran. Plugins get live events, not history. Tools can still address any session directly by ID.
+- `recall` is BM25 word search over titles, summaries and transcripts; it is not semantic search, and it does not match text inside a word.
 - `send_message` finds a session by title only among indexed sessions. An ambiguous title returns the candidates, so pass the ID.
-- Plugin storage holds the index (session titles, directories and recent transcript text from every project on the server) and every peer message and receipt. It is never expired or garbage-collected, so it grows with use; treat it as sensitive. Directory filters in `recall` are a convenience, not access control.
+- Plugin storage holds the session index (titles and directories from every project on the server), the recall index file holds the transcript text of every session and every peer message and receipt. It is never expired or garbage-collected, so it grows with use; treat it as sensitive. Directory filters in `recall` are a convenience, not access control.
 - The peer inbox has no total size limit. Each message is capped at 40 KiB, but every distinct message stays on disk and in the server's memory, even after it is acknowledged or archived, and all of them are loaded at startup. A sender stuck in a loop of passive reports can use up disk or memory. Acknowledge or archive entries to keep the inbox views short; this does not free space. Watch `stored_bytes` in `peer_inbox status`.
 - Digest and peer-inbox state assume one OpenCode server owns the plugin storage. Two servers sharing the same storage are not supported.
 - If the recipient session runs on a provider with the ID `claude-code` (a Claude Code CLI bridge), the reply hint names `mcp__opencode__send_message` instead of `send_message`. Nothing else depends on it.

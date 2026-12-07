@@ -1,6 +1,6 @@
 # opencode-meta (OpenCode v2 plugin)
 
-Typed, read-only `opencode_meta` tool for bounded questions about current OpenCode session metadata. This is the v2 port: it no longer opens the SQLite database directly (as the v1 version did) and instead uses the v2 plugin API plus a live event index shared with `../opencode-recall-lite/session-index.ts`.
+Typed, read-only `opencode_meta` tool for bounded questions about current OpenCode session metadata. This is the v2 port: it no longer opens the SQLite database directly (as the v1 version did) and instead uses the v2 plugin API plus a live event index kept by `../opencode-recall-lite/session-index.ts`; lists read every indexed session (no 2,000 cap).
 
 ## Operations
 
