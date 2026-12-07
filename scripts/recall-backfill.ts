@@ -8,6 +8,7 @@
 //
 // --sleep-ms N pauses N ms after each session it reads, leaving the live server gaps (5 adds ~2 min for 20,000).
 import { Database, constants } from "bun:sqlite"
+import { resolve } from "node:path"
 import { applySession, defaultIndexPath, openIndex, resetSchema } from "../plugins/opencode-recall-lite/lib.ts"
 
 export interface BackfillOptions {
@@ -109,7 +110,7 @@ if (import.meta.main) {
     console.error("Usage: bun scripts/recall-backfill.ts --db PATH/opencode.db [--index PATH] [--rebuild] [--sleep-ms N]")
     process.exit(2)
   }
-  const index = value("--index") ?? defaultIndexPath({ OPENCODE_DB: db })
+  const index = value("--index") ?? defaultIndexPath({ OPENCODE_DB: resolve(db) })
   console.log(`source ${db} (read-only) -> index ${index}`)
   await backfill({ db, index, rebuild: args.includes("--rebuild"), sleepMs: Number(value("--sleep-ms") ?? 0) })
 }

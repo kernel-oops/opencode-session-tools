@@ -4,6 +4,7 @@ import plugin from "./index.ts"
 import {
   applySession,
   clearLegacy,
+  defaultIndexPath,
   deleteSession,
   ftsQuery,
   handleEvent,
@@ -376,5 +377,14 @@ describe("session-index", () => {
     const output = boundedJson(big, 4096)
     expect(Buffer.byteLength(output)).toBeLessThanOrEqual(4096)
     expect(JSON.parse(output).output_truncated).toBe(true)
+  })
+})
+
+describe("defaultIndexPath", () => {
+  test("sits beside an absolute OPENCODE_DB", () => {
+    expect(defaultIndexPath({ OPENCODE_DB: "/data/oc/opencode.db", XDG_DATA_HOME: "/xdg" })).toBe("/data/oc/plugin/recall-index.db")
+  })
+  test("ignores a relative OPENCODE_DB and uses the default", () => {
+    expect(defaultIndexPath({ OPENCODE_DB: "opencode.db", XDG_DATA_HOME: "/xdg" })).toBe("/xdg/opencode/plugin/recall-index.db")
   })
 })

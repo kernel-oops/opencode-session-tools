@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite"
 import { mkdirSync } from "node:fs"
 import { homedir } from "node:os"
-import { dirname, join } from "node:path"
+import { dirname, isAbsolute, join } from "node:path"
 import {
   boundedJson,
   classifyEvent,
@@ -78,7 +78,8 @@ export function indexRows(message: any): IndexRow[] {
 }
 
 export function defaultIndexPath(env = process.env): string {
-  if (env.OPENCODE_DB) return join(dirname(env.OPENCODE_DB), "plugin", "recall-index.db")
+  // A relative OPENCODE_DB would resolve against whatever the server's cwd is, so it is ignored.
+  if (env.OPENCODE_DB && isAbsolute(env.OPENCODE_DB)) return join(dirname(env.OPENCODE_DB), "plugin", "recall-index.db")
   return join(env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "opencode", "plugin", "recall-index.db")
 }
 

@@ -11,7 +11,7 @@ Both tools are registered with `codemode: false` so the model sees them directly
 
 ## How it indexes
 
-The index is the plugin's own SQLite file with an FTS5 table (`porter unicode61` tokeniser), separate from the OpenCode database, disposable and rebuildable. It needs Bun's `bun:sqlite` (the OpenCode server runs on Bun). Default path: `plugin/recall-index.db` beside `$OPENCODE_DB`, else `$XDG_DATA_HOME/opencode/plugin/recall-index.db`; set `"options": { "indexPath": "..." }` to choose. If the file cannot be opened, both tools answer `recall index unavailable: <reason>` and nothing else is affected.
+The index is the plugin's own SQLite file with an FTS5 table (`porter unicode61` tokeniser), separate from the OpenCode database, disposable and rebuildable. It needs Bun's `bun:sqlite` (the OpenCode server runs on Bun). Default path: `plugin/recall-index.db` beside `$OPENCODE_DB` (when it is an absolute path), else `$XDG_DATA_HOME/opencode/plugin/recall-index.db`; set `"options": { "indexPath": "..." }` to choose. If the file cannot be opened, both tools answer `recall index unavailable: <reason>` and nothing else is affected.
 
 - `session.created`, `session.renamed` and `session.deleted` events maintain the session row and its title row.
 - `session.execution.succeeded|failed|interrupted` events refresh the session: `ctx.session.get` and `ctx.session.context`, then one write transaction adds rows for every message not yet indexed (tracked exactly by message ID, so repeats and the several per-location plugin instances never duplicate rows). An unfinished final assistant message waits for the next refresh. `recall` also refreshes the calling session, and `recall_get` its target.
