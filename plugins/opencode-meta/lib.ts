@@ -483,10 +483,21 @@ export async function setupMeta(ctx: any, setup: { indexing?: boolean } = {}): P
     // Exact native evidence for a digest batch's own prompt ID; never for any other inbox item.
     void digest.inbox.nativeSettled(sessionID, inboxID, event.type === "session.inbox.cancelled" ? "cancelled" : "delivered").catch((error) => log("peer inbox event error", error))
   })
-  const hooks = typeof ctx.tool?.hook !== "function" ? [] : [
+  const hooks: any[] = typeof ctx.tool?.hook !== "function" ? [] : [
     await ctx.tool.hook("execute.before", (event: any) => relay.toolStarted(event.sessionID, event.tool)),
     await ctx.tool.hook("execute.after", (event: any) => relay.subagentFinished(event)),
   ]
+  // Prompt admission, not a per-request context hook: the line becomes part of that user message, so it shows on that turn
+  // only, never changes earlier messages (prompt cache) and never wakes an idle session. Plugin-framed prompts keep their exact text.
+  if (typeof ctx.session?.hook === "function") {
+    hooks.push(
+      await ctx.session.hook("prompt", async (event: any) => {
+        if (event.metadata?.crossSession) return
+        const line = await digest.inbox.nudge(event.sessionID).catch(() => undefined)
+        if (line) event.prompt.text = `${event.prompt.text}\n\n${line}`
+      }),
+    )
+  }
   await ctx.tool.transform((editor: any) => {
     editor.add({
       name: "opencode_meta",

@@ -581,15 +581,17 @@ describe("native completions bypass digest; old ledger parsing", () => {
     expect(w.prompts).toEqual([])
   })
 
-  test("actual plugin setup never registers synthetic or prompt hooks, regardless of old options", async () => {
+  test("actual plugin setup registers only the inbox-nudge prompt hook, regardless of old options", async () => {
     for (const option of [undefined, true, "all", "successes", "off", false]) {
       delete (globalThis as any)[REGISTRY_KEY]
       const ctx: any = makeMockCtx({ options: { digestSessions: ["ses_ctl"], digestCompletions: option }, sessions: { ses_ctl: sessionInfo("ses_ctl") } })
-      ctx.session.hook = async () => { throw new Error("must never register a session hook") }
+      const hooked: string[] = []
+      ctx.session.hook = async (name: string) => { hooked.push(name); return { dispose: async () => {} } }
       const cleanup = await plugin.setup(ctx)
       const registry = (globalThis as any)[REGISTRY_KEY] as Registry
       expect(registry.held.size).toBe(0)
       expect(ctx._tools.map((tool: any) => tool.name)).toEqual(["opencode_meta", "send_message", "peer_inbox"])
+      expect(hooked).toEqual(["prompt"])
       await cleanup()
     }
     delete (globalThis as any)[REGISTRY_KEY]
