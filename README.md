@@ -6,7 +6,7 @@ Session tools for [OpenCode](https://opencode.ai) **2.2**, as two local plugins 
   - `opencode_meta`: bounded, read-only session metadata (a session, its parent and children, message and tool statistics, recent sessions, tool usage).
   - `send_message`: cross-session messaging, in the style of Claude Code's. One session sends plain text to another by ID or title; by default the target receives it at its next step boundary, marked as coming from a peer (not from its user, and never an approval), with the address to reply to. Messages carry a `priority` (`normal` or `urgent`, which needs a reason) and an optional typed `receipt`.
   - `peer_inbox`: the calling session's own inbox of passive FYI receipts (stored without waking it) and held digest messages; list, read and acknowledge them.
-  - Digest mode (`opencode_meta` `message_digest`): a busy session can batch routine incoming messages into one prompt every 5–60 minutes, while urgent ones still arrive at once.
+  - Digest mode (`opencode_meta` `message_digest`): a busy session can batch routine incoming messages into one prompt every 5–60 minutes, while urgent ones still arrive at once. Unread passive FYIs can join a batch if there is room, but never trigger one.
 - **`opencode-recall-lite`**
   - `recall` / `recall_get`: search earlier sessions across projects, and read one back.
   - A short system reminder to search history before answering questions about it.

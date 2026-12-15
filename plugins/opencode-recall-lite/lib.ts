@@ -404,8 +404,11 @@ function window(db: Database, sid: number, centre: number, maxChars: number): { 
   const line = (row: any) => `[${row.kind}] ${oneLine(row.summary ?? row.body ?? "")}`
   const columns = "SELECT rowid, kind, summary, body FROM doc"
   const centreRow = db.query(`${columns} WHERE rowid = ?`).get(centre)
-  const before = db.query(`${columns} WHERE rowid > ? AND rowid < ? ORDER BY rowid DESC`).iterate(lo, centre)[Symbol.iterator]()
-  const after = db.query(`${columns} WHERE rowid > ? AND rowid <= ? ORDER BY rowid`).iterate(centre, hi)[Symbol.iterator]()
+  // Bun leaves a partially consumed iterator's cached statement busy even after return(). Finalise both on exit.
+  using olderRows = db.prepare(`${columns} WHERE rowid > ? AND rowid < ? ORDER BY rowid DESC`)
+  using newerRows = db.prepare(`${columns} WHERE rowid > ? AND rowid <= ? ORDER BY rowid`)
+  const before = olderRows.iterate(lo, centre)[Symbol.iterator]()
+  const after = newerRows.iterate(centre, hi)[Symbol.iterator]()
   const older: string[] = []
   const newer: string[] = []
   let used = centreRow ? line(centreRow).length : 0
@@ -429,8 +432,6 @@ function window(db: Database, sid: number, centre: number, maxChars: number): { 
       ;(side === 0 ? older : newer).push(text)
     }
   }
-  before.return?.()
-  after.return?.()
   return { lines: [...older.reverse(), ...(centreRow ? [line(centreRow)] : []), ...newer], truncated }
 }
 
@@ -459,7 +460,7 @@ export async function recallGet(db: Database, sessions: SessionApiLike, rawArgs:
     updated: new Date(record.updated).toISOString(),
   })
   // Not boundedJson: it clips every string to its first 8 KiB. Text longer than max_chars (a long centre row) is cut
-  // around the match when there is one, else from its start, which keeps the newest text of a tail. Multi-byte
+  // around the match when there is one, else from its start to keep the newest text, allowing for the ellipsis. Multi-byte
   // text is then trimmed to the byte bound.
   const render = (transcript: string) =>
     JSON.stringify(
@@ -470,7 +471,7 @@ export async function recallGet(db: Database, sessions: SessionApiLike, rawArgs:
   const clipped =
     text.length <= args.max_chars!
       ? text
-      : ((best && excerpt(text, args.query!, args.max_chars! - 2)) ?? `…${text.slice(text.length - args.max_chars!)}`)
+      : ((best && excerpt(text, args.query!, args.max_chars! - 2)) ?? `…${text.slice(1 - args.max_chars!)}`)
   let output = render(clipped)
   const excess = Buffer.byteLength(output) - (MAX_GET_BYTES + 2048)
   // Each dropped character removes at least one output byte; +4 also covers re-adding the 3-byte ellipsis.

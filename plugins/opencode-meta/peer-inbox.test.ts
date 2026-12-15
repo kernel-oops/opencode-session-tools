@@ -492,7 +492,7 @@ describe("bounded digest batches from the peer inbox", () => {
       await w.send(i % 2 ? "ses_w1" : "ses_w2", `update ${i}`, i === 3 ? { receipt: fyi({ id: "x3", kind: "actionable", state: "failed", restrictions: ["Exact: do not retry before 18:00 UTC"] }) } : {})
       w.advance(1)
     }
-    // Passive FYIs never join a digest.
+    // Passive FYIs only fit in the last batch.
     for (let i = 0; i < 10; i++) await w.send("ses_w1", `fyi ${i}`, { receipt: fyi() })
     w.advance(5 * MIN)
     await w.digest.tick(0)
@@ -500,9 +500,9 @@ describe("bounded digest batches from the peer inbox", () => {
     expect(w.prompts).toHaveLength(1)
     const first = w.prompts[0]
     expect(first.id).toMatch(/^msg_[0-9a-f]{12}[0-9A-Za-z]{14}$/)
-    expect(first.metadata.crossSession.digest).toMatchObject({ count: 20, remaining: 25 })
+    expect(first.metadata.crossSession.digest).toMatchObject({ count: 20, remaining: 35 })
     expect(first.text).toStartWith("[cross-session digest: 20 routine messages from other sessions, held since")
-    expect(first.text).toContain("25 more held messages wait for the next digest")
+    expect(first.text).toContain("35 more held messages wait for the next digest")
     expect(first.text).toContain("not from your user")
     expect(first.text).not.toContain("fyi ")
     // The failed, restricted one is shown first, its restriction exactly; the batch holds the 20 oldest.
@@ -516,10 +516,10 @@ describe("bounded digest batches from the peer inbox", () => {
     await w.digest.tick(0)
     w.advance(5 * MIN)
     await w.digest.tick(0)
-    expect(w.prompts.map((prompt) => prompt.metadata.crossSession.digest.count)).toEqual([20, 20, 5])
+    expect(w.prompts.map((prompt) => prompt.metadata.crossSession.digest.count)).toEqual([20, 20, 15])
     expect(new Set(w.prompts.map((prompt) => prompt.id)).size).toBe(3)
     expect(w.prompts.every((prompt) => Buffer.byteLength(prompt.text) <= MAX_BATCH_BYTES)).toBe(true)
-    expect(w.digest.inbox.status("ses_ctl")).toMatchObject({ offered: 45, pending: 10, passive_pending: 10, actionable_pending: 0 })
+    expect(w.digest.inbox.status("ses_ctl")).toMatchObject({ offered: 55, pending: 0, passive_pending: 0, actionable_pending: 0 })
     expect(eventKeys(w.storage)).toHaveLength(55)
   })
 
@@ -538,7 +538,7 @@ describe("bounded digest batches from the peer inbox", () => {
     for (let i = 0; i < 5; i++) expect(w.prompts.filter((prompt) => prompt.text.includes(`${i}${"€".repeat(7_999)}`))).toHaveLength(1)
   })
 
-  test("turning digest mode off delivers one bounded batch of held messages and never passive FYIs", async () => {
+  test("turning digest mode off includes passive FYIs only when a routine batch has room", async () => {
     const w = world()
     await w.digest.enable("ses_ctl", 15)
     for (let i = 0; i < 5; i++) await w.send("ses_w1", `fyi ${i}`, { receipt: fyi() })
@@ -552,8 +552,9 @@ describe("bounded digest batches from the peer inbox", () => {
     expect(w.prompts).toHaveLength(1)
     w.advance(2 * MIN)
     await w.digest.tick(0)
-    expect(w.prompts.map((prompt) => prompt.metadata.crossSession.digest.count)).toEqual([20, 5])
-    expect(w.prompts.every((prompt) => !prompt.text.includes("fyi "))).toBe(true)
+    expect(w.prompts.map((prompt) => prompt.metadata.crossSession.digest.count)).toEqual([20, 10])
+    expect(w.prompts[0].text).not.toContain("fyi ")
+    expect(w.prompts[1].text).toContain("5 routine messages and 5 FYI receipts")
   })
 
   test("a known failure before admission retries the same manifest and native ID; nothing is duplicated", async () => {
@@ -574,6 +575,58 @@ describe("bounded digest batches from the peer inbox", () => {
     expect(w.prompts[0].id).toBe(batch!.prompt_id)
     expect(w.registry.inbox.batches.get("ses_ctl")!.size).toBe(1)
     expect(w.digest.inbox.status("ses_ctl")).toMatchObject({ offered: 1, pending: 0 })
+  })
+
+  test("a known-unsent retry withdraws stale FYIs before reframing, including after recovery", async () => {
+    const w = world()
+    await w.digest.enable("ses_ctl", 5)
+    await w.send("ses_w1", "routine")
+    for (const id of ["read", "superseded", "processed", "archived", "still-unread"]) {
+      await w.send("ses_w1", `report ${id}`, { receipt: fyi({ id }) })
+    }
+    delete w.known.ses_ctl
+    expect(await w.digest.flush("ses_ctl")).toBe(0)
+    const [old] = [...w.registry.inbox.batches.get("ses_ctl")!.values()]
+    expect(old!.state).toBe("failed_before_admission")
+    expect(old!.refs).toHaveLength(6)
+    await w.digest.inbox.read("ses_ctl", ["ses_w1:read"])
+    await w.digest.inbox.ack("ses_ctl", [{ id: "ses_w1:archived", expected_version: 0 }], "archive")
+    await w.digest.inbox.ack("ses_ctl", [{ id: "ses_w1:processed", expected_version: 0 }], "processed")
+    const again = world({ storage: w.storage })
+    await again.digest.restoreFromStorage()
+    await again.send("ses_w1", "replacement", { receipt: fyi({ id: "new", supersedes: ["superseded"] }) })
+    expect(await again.digest.flush("ses_ctl")).toBe(3)
+    expect(again.registry.inbox.batches.get("ses_ctl")!.get(old!.id)?.state).toBe("withdrawn")
+    expect(again.prompts).toHaveLength(1)
+    expect(again.prompts[0].id).not.toBe(old!.prompt_id)
+    expect(again.prompts[0].metadata.crossSession.digest.ids).toEqual([old!.refs[0], "ses_w1:new", "ses_w1:still-unread"])
+    expect(again.prompts[0].text).not.toMatch(/report (read|superseded|processed|archived)/)
+  })
+
+  test("an eligible FYI retries with the same ID, but a later read cannot release an uncertain admission", async () => {
+    const w = world()
+    await w.digest.enable("ses_ctl", 5)
+    await w.send("ses_w1", "held original")
+    await w.send("ses_w1", "passive original", { receipt: fyi({ id: "p" }) })
+    const present = w.known.ses_ctl
+    delete w.known.ses_ctl
+    expect(await w.digest.flush("ses_ctl")).toBe(0)
+    const [batch] = [...w.registry.inbox.batches.get("ses_ctl")!.values()]
+    w.known.ses_ctl = present
+    const prompt = w.sessions.prompt
+    w.sessions.prompt = async (input) => {
+      await prompt(input)
+      throw new Error("lost response")
+    }
+    expect(await w.digest.flush("ses_ctl")).toBe(0)
+    expect(w.prompts[0].id).toBe(batch!.prompt_id)
+    expect(w.prompts[0].text).toContain("passive original")
+    await w.digest.inbox.read("ses_ctl", ["ses_w1:p"])
+    w.sessions.prompt = prompt
+    await w.send("ses_w1", "new message")
+    expect(await w.digest.flush("ses_ctl")).toBe(1)
+    expect(batch!.state).toBe("admission_unknown")
+    expect(w.prompts[1].text).not.toContain("original")
   })
 
   test("unknown admission, cancellation and late native evidence are reconciled only by exact prompt ID", async () => {

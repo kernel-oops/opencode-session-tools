@@ -1,7 +1,7 @@
 // Message digest: a session that opts in gets routine ("normal" priority) cross-session messages collected and
 // delivered together, at most one bounded batch per interval, instead of being woken by each one. Urgent messages are
 // delivered at once, with any held messages that fit carried after them in the same prompt (sendNow). Held messages are originals in the peer inbox (peer-inbox.ts): delivery records a
-// batch manifest and never deletes them. Passive FYI receipts are never delivered by a digest.
+// batch manifest and never deletes them. Unread passive FYIs can join a digest but never trigger one.
 //
 // Why: a long-running controller with a large context re-reads all of it on every wake. Ten or twenty workers each
 // reporting progress wake it dozens of times an hour; most of those reports could wait a few minutes.
@@ -228,10 +228,12 @@ const precedence = (receipt?: Receipt) =>
  * attention first, then age; nothing is shortened. Messages left over or too large are named, not summarised.
  */
 export function batchText(events: ReadonlyArray<PeerEvent>, input: { minutes?: number; remaining: number; oversize: ReadonlyArray<PeerEvent>; carried?: boolean }): string {
-  const sorted = [...events].sort((a, b) => precedence(a.receipt) - precedence(b.receipt) || a.at - b.at || (a.ref < b.ref ? -1 : 1))
+  const sorted = [...events].sort((a, b) => Number(a.passive) - Number(b.passive) || precedence(a.receipt) - precedence(b.receipt) || a.at - b.at || (a.ref < b.ref ? -1 : 1))
   const all = [...events, ...input.oversize]
   const oldest = Math.min(...all.map((event) => event.at))
-  const head = `[cross-session digest: ${plural(sorted.length, "routine message")} from other sessions, held since ${time(oldest)}${input.carried ? ", delivered now with the message above" : ""}]`
+  const fyis = sorted.filter((event) => event.passive).length
+  const count = fyis ? `${plural(sorted.length - fyis, "routine message")} and ${plural(fyis, "FYI receipt")}` : plural(sorted.length, "routine message")
+  const head = `[cross-session digest: ${count} from other sessions, held since ${time(oldest)}${input.carried ? ", delivered now with the message above" : ""}]`
   const why = input.minutes
     ? `Digest mode is on for this session (every ${input.minutes} min): routine messages from other sessions are collected and delivered together; urgent messages arrive at once.`
     : "Digest mode is off for this session now; these were held while it was on."
@@ -315,7 +317,7 @@ export class Digest {
     await this.serial(sessionID, () => this.save(sessionID, { minutes, last: last() }))
   }
 
-  /** Turns digest mode off, remembers that, and delivers one bounded batch of anything held at once (never passive FYIs). */
+  /** Turns digest mode off, remembers that, and delivers one bounded batch if routine messages are held. */
   async disable(sessionID: string): Promise<{ had: boolean; flushed: number }> {
     await this.ready()
     const had = await this.serial(sessionID, async () => {

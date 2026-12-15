@@ -55,7 +55,7 @@ const strings = (maxItems: number, maxLength: number) => ({ type: "array", maxIt
 export const RECEIPT_INPUT = {
   type: "object",
   description:
-    'Optional typed receipt; untyped messages keep their existing delivery. kind "fyi" at normal priority with no state other than "progress" or "completed", no restrictions and no unresolved items is stored in the recipient\'s peer inbox without waking it or any model: the result says recorded and passive, and the recipient has not read it until it checks peer_inbox. Any other receipt (kind "actionable", an FYI with state "blocked", "failed", "cancelled" or "unknown", restrictions or unresolved items, or an unrecognised kind or state) is delivered as usual, with its fields shown. An FYI may name earlier FYI receipt IDs of its own for the same work_item, revision and job_id in `supersedes`; those then show as archived, never deleted. Free text labelled FYI is not checked: label honestly.',
+    'Optional typed receipt; untyped messages keep their existing delivery. kind "fyi" at normal priority with no state other than "progress" or "completed", no restrictions and no unresolved items is stored in the recipient\'s peer inbox without waking it or any model: the result says recorded and passive, and the recipient can read it in peer_inbox or receive it with a routine digest. Any other receipt (kind "actionable", an FYI with state "blocked", "failed", "cancelled" or "unknown", restrictions or unresolved items, or an unrecognised kind or state) is delivered as usual, with its fields shown. An FYI may name earlier FYI receipt IDs of its own for the same work_item, revision and job_id in `supersedes`; those then show as archived, never deleted. Free text labelled FYI is not checked: label honestly.',
   properties: {
     version: { type: "integer", enum: [1] },
     id: { type: "string", pattern: ID_PATTERN, description: "Your idempotency key, scoped to you and the recipient: resending the same receipt is not duplicated; reusing it for different content is refused." },
@@ -487,6 +487,46 @@ export class PeerInbox {
     return out.sort(byAge)
   }
 
+  private unreadFyi(entry: Entry) {
+    return entry.event.passive && entry.disposition?.read_at === undefined && this.view(entry).status === "pending"
+  }
+
+  /** A known-unsent manifest may have gone stale since reservation or a failed lookup. */
+  private fyisCurrent(batch: Batch) {
+    return batch.refs.every((ref) => {
+      const entry = this.entries(batch.to).get(ref)
+      return entry && entry.batch === batch.id && (!entry.event.passive || this.unreadFyi(entry))
+    })
+  }
+
+  /** Budget routine originals first. Even mentioning deferred FYIs in the footer must not displace one. */
+  private select(to: string, routine: Entry[], limit: number, fits: (events: PeerEvent[], remaining: number) => boolean) {
+    const chosen: PeerEvent[] = []
+    for (const entry of routine) {
+      if (chosen.length >= limit || !fits([...chosen, entry.event], routine.length - chosen.length - 1)) break
+      chosen.push(entry.event)
+    }
+    const remaining = routine.length - chosen.length
+    if (!chosen.length) return { chosen, remaining }
+    const fyis: Entry[] = []
+    for (const entry of this.entries(to).values()) {
+      if (!this.unreadFyi(entry)) continue
+      if (!entry.batch || this.batches(to).get(entry.batch)?.state === "withdrawn") fyis.push(entry)
+    }
+    if (!fyis.length) return { chosen, remaining }
+    let left = remaining + fyis.length
+    if (!remaining && chosen.length < limit) {
+      for (const entry of fyis.sort(byAge)) {
+        if (!fits([...chosen, entry.event], left - 1)) continue
+        chosen.push(entry.event)
+        left--
+        if (chosen.length === limit) break
+      }
+    }
+    // The last accepted FYI already paid for the footer. Otherwise it is optional.
+    return { chosen, remaining: chosen.length > routine.length || fits(chosen, left) ? left : remaining }
+  }
+
   /** Recipients with something an automatic digest may deliver. */
   recipients(): string[] {
     return [...this.registry.entries.keys()].filter((to) => this.waiting(to).length > 0)
@@ -515,24 +555,17 @@ export class PeerInbox {
       for (;;) {
         const retry = waiting.map((entry) => (entry.batch ? this.batches(to).get(entry.batch) : undefined)).find((batch) => batch?.state === "failed_before_admission")
         if (!retry) break
-        if (!policy || policy.allowed(retry)) return this.fence(retry)
-        // Framed under another policy: durably withdrawn before its originals are framed anew, else they stay fenced.
-        if (!(await this.withdraw(retry, "the delivery policy that framed it changed before admission; not sent"))) return undefined
+        if ((!policy || policy.allowed(retry)) && this.fyisCurrent(retry)) return this.fence(retry)
+        // Only known-unsent batches reach here. Withdraw durably before framing their originals anew.
+        if (!(await this.withdraw(retry, "the delivery policy or FYI eligibility changed before admission; not sent"))) return undefined
         waiting = this.waiting(to)
       }
       if (!waiting.length) return undefined
       // Measures the prompt as admitted: its stable ID has a fixed length.
-      const size = (rendered: { text: string; metadata: Record<string, unknown> }) =>
-        bytes({ sessionID: to, id: promptID(0), text: rendered.text, delivery: "steer", metadata: rendered.metadata })
-      const chosen: PeerEvent[] = []
-      let oversize: PeerEvent[] = []
-      for (const entry of waiting) {
-        if (chosen.length >= MAX_BATCH_EVENTS) break
-        if (size(render([...chosen, entry.event], waiting.length - chosen.length - 1, [])) > MAX_BATCH_BYTES) break
-        chosen.push(entry.event)
-      }
-      if (!chosen.length) oversize = [waiting[0]!.event]
-      const { text, metadata } = render(chosen, waiting.length - chosen.length - oversize.length, oversize)
+      const { chosen, remaining } = this.select(to, waiting, MAX_BATCH_EVENTS, (events, left) =>
+        bytes({ sessionID: to, id: promptID(0), delivery: "steer", ...render(events, left, []) }) <= MAX_BATCH_BYTES)
+      const oversize = chosen.length ? [] : [waiting[0]!.event]
+      const { text, metadata } = render(chosen, remaining - oversize.length, oversize)
       return this.reserve(to, [...chosen, ...oversize], oversize, text, metadata, "steer", policy?.frame)
     })
     if (!batch) return { delivered: 0 }
@@ -576,16 +609,11 @@ export class PeerInbox {
         const previous = entry.batch ? this.batches(to).get(entry.batch) : undefined
         if (entry.batch && previous?.state !== "withdrawn") return { batch: previous, duplicate: true }
       }
-      const waiting = carry && this.registry.loaded ? this.waiting(to).filter((entry) => entry.event.ref !== event?.ref && this.batches(to).get(entry.batch ?? "")?.state !== "failed_before_admission") : []
-      const size = (rendered: { text: string; metadata: Record<string, unknown> }) => bytes({ sessionID: to, id: promptID(0), text: rendered.text, delivery, metadata: rendered.metadata })
-      const chosen: PeerEvent[] = []
-      for (const entry of waiting) {
-        if (chosen.length + (event ? 1 : 0) >= MAX_BATCH_EVENTS) break
-        if (size(carry!.render([...chosen, entry.event], waiting.length - chosen.length - 1)) > MAX_BATCH_BYTES) break
-        chosen.push(entry.event)
-      }
+      const routine = carry && this.registry.loaded ? this.waiting(to).filter((entry) => entry.event.ref !== event?.ref && this.batches(to).get(entry.batch ?? "")?.state !== "failed_before_admission") : []
+      const { chosen, remaining } = this.select(to, routine, MAX_BATCH_EVENTS - (event ? 1 : 0), (events, left) =>
+        bytes({ sessionID: to, id: promptID(0), delivery, ...carry!.render(events, left) }) <= MAX_BATCH_BYTES)
       if (!event && !chosen.length) return { plain: true }
-      const rendered = chosen.length ? carry!.render(chosen, waiting.length - chosen.length) : { text, metadata }
+      const rendered = chosen.length ? carry!.render(chosen, remaining) : { text, metadata }
       const batch = await this.reserve(to, [...(event ? [event] : []), ...chosen], [], rendered.text, rendered.metadata, delivery, chosen.length ? carry!.policy.frame : undefined)
       return batch || event ? { batch, carried: chosen.length } : { plain: true }
     })
@@ -701,6 +729,7 @@ export class PeerInbox {
       const target = await api.get({ sessionID: to }).catch(() => undefined)
       if (!target) return { state: "failed_before_admission", error: "recipient session not found; not sent" }
       if (policy && !policy.allowed(batch)) return { state: "withdrawn", error: "the delivery policy changed before admission; not sent" }
+      if (!this.fyisCurrent(batch)) return { state: "withdrawn", error: "an FYI is no longer eligible; not sent" }
       try {
         await api.prompt({ sessionID: to, id: batch.prompt_id, text: batch.text, delivery: batch.delivery ?? "steer", metadata: batch.metadata })
         return { state: "admitted" }
@@ -747,6 +776,13 @@ export class PeerInbox {
       // The in-memory state is already the truth for this process; a failed write leaves an older durable state, which
       // restore treats conservatively (prepared reads as unknown).
       await this.store.set(batchKey(batch.to, batch.id), batch).catch((failure) => this.log(`${batch.to}: digest ${batch.id} state not persisted: ${message(failure)}`))
+      // Do not advance the nudge cursor past older FYIs that did not fit. Offered entries already skip the nudge.
+      if (state === "admitted") {
+        for (const ref of batch.refs) {
+          const entry = this.entries(batch.to).get(ref)
+          if (entry?.event.passive && !batch.oversize.includes(ref)) await this.markRead(entry)
+        }
+      }
     })
   }
 
@@ -922,17 +958,19 @@ export class PeerInbox {
     }
     // Later descriptors count too: give back whole entries, last first, until the complete result fits.
     while (chosen.length && bytes(result()) > MAX_BATCH_BYTES) remaining.unshift(chosen.pop()!.id)
-    for (const { id, entry } of chosen) {
-      if (entry.disposition?.read_at) continue
-      await this.locked(to, async () => {
-        const next = { ...entry.disposition, version: entry.disposition?.version ?? 0, read_at: this.now() }
-        await this.store.set(stateKey(to, id), next).then(
-          () => (entry.disposition = next),
-          (error) => this.log(`${to}: read time for ${id} not recorded: ${message(error)}`),
-        )
-      })
-    }
+    for (const { entry } of chosen) await this.locked(to, () => this.markRead(entry))
     return result()
+  }
+
+  /** Called under the recipient lock, both for explicit reads and FYIs included in admitted prompts. */
+  private async markRead(entry: Entry) {
+    if (entry.disposition?.read_at) return
+    const { to, ref } = entry.event
+    const next = { ...entry.disposition, version: entry.disposition?.version ?? 0, read_at: this.now() }
+    await this.store.set(stateKey(to, ref), next).then(
+      () => (entry.disposition = next),
+      (error) => this.log(`${to}: read time for ${ref} not recorded: ${message(error)}`),
+    )
   }
 
   /** Explicit, versioned dispositions, applied per item (no multi-record transaction). Never sends or wakes anything. */

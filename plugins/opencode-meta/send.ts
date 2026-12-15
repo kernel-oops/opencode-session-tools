@@ -60,7 +60,7 @@ export const SEND_DESCRIPTION =
   "Set `priority` honestly: \"urgent\" only when the target must act now (a blocker, a failure, a decision or permission it must give, a security/data-loss/live-incident issue, or the answer to a question it is waiting on); everything else, including progress reports, FYI and finished work, is \"normal\" (the default). A target in digest mode holds normal messages for its next digest (`held: true, digest: true`, with roughly when): that is expected, so do not resend or upgrade a routine message to get it through faster. " +
   "An urgent message must include `urgent_reason`, starting with its category (blocker, failure, decision, permission, incident, awaited-reply); without one it is sent as normal and the result says so. " +
   "Not urgent: progress reports, \"review started\", \"sent X directly to Y\", a hash or result nobody is waiting on, a green test run, a plan or summary. " +
-  "For a progress report or result that needs nothing from the target, add `receipt: {version: 1, kind: \"fyi\", work_item, revision, state: \"progress\" or \"completed\"}`: it is stored in the target's peer inbox (`recorded: true, passive: true`) without waking it or any model, and the target reads it with peer_inbox when it chooses; it has not seen it yet. A receipt with kind \"actionable\", restrictions, unresolved items or a blocked, failed, cancelled or unknown state is delivered as usual. Messages without a receipt keep their existing delivery. " +
+  "For a progress report or result that needs nothing from the target, add `receipt: {version: 1, kind: \"fyi\", work_item, revision, state: \"progress\" or \"completed\"}`: it is stored in the target's peer inbox (`recorded: true, passive: true`) without waking it or any model, and the target can read it with peer_inbox or receive it with a routine digest. A receipt with kind \"actionable\", restrictions, unresolved items or a blocked, failed, cancelled or unknown state is delivered as usual. Messages without a receipt keep their existing delivery. " +
   "Use opencode_meta recent_sessions to find sessions. `delivered: true` only means the message was admitted; when the target was idle the result also says whether its run ended (`processed`), and a `warning` means it likely cannot read the message (for example its provider usage limit is reached), so do not wait for a reply."
 
 export interface SendSessionApi {
@@ -273,7 +273,7 @@ export async function sendMessage(
       title: target.title,
       status: "pending",
       ...(stored.supersession ? { supersession_applied: stored.supersession.applied, ...stored.supersession } : {}),
-      note: `Stored in ${target.id}'s peer inbox without waking it. It has not read this and will see it only when it checks peer_inbox; nothing is due. Do not resend it or expect a reply.`,
+      note: `Stored in ${target.id}'s peer inbox without waking it. It has not read this yet. It can read it with peer_inbox or receive it with a routine digest. Nothing is due. Do not resend it or expect a reply.`,
     }
   }
   const shown = withReceipt(text, receipt)

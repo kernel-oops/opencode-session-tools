@@ -62,7 +62,7 @@ function deferred() {
   return { promise, resolve }
 }
 
-test("urgent first, then the held digest, in one prompt and one manifest; exactly once; passive FYIs untouched", async () => {
+test("urgent first, then the held digest and unread FYIs, in one prompt and one manifest, exactly once", async () => {
   const w = await world()
   await w.digest.enable("ses_ctl", 15)
   expect(await w.send("ses_w1", "passive note", { receipt: { version: 1, kind: "fyi", id: "p1", state: "progress" } })).toMatchObject({ passive: true })
@@ -83,14 +83,15 @@ test("urgent first, then the held digest, in one prompt and one manifest; exactl
   expect(count(prompt.text, "routine typed")).toBe(1)
   expect(count(prompt.text, "routine untyped")).toBe(1)
   expect(prompt.text).toContain('- exactly "this" — ünchanged')
-  expect(prompt.text).not.toContain("passive note")
+  expect(count(prompt.text, "passive note")).toBe(1)
+  expect(prompt.text.indexOf("passive note")).toBeGreaterThan(prompt.text.indexOf("routine untyped"))
   expect(prompt.text).toEndWith("reply with send_message to the sender's session ID if a reply is needed.")
-  expect(prompt.metadata.crossSession).toMatchObject({ from: "ses_w1", priority: "urgent", receipt: { id: "u1" }, carried: { count: 2, remaining: 0, ids: ["ses_w2:r1", expect.stringMatching(/^ses_w2:/)] } })
+  expect(prompt.metadata.crossSession).toMatchObject({ from: "ses_w1", priority: "urgent", receipt: { id: "u1" }, carried: { count: 3, remaining: 0, ids: ["ses_w2:r1", expect.stringMatching(/^ses_w2:/), "ses_w1:p1"] } })
   const [batch] = batches(w.store)
   expect(batches(w.store)).toHaveLength(1)
-  expect(batch).toMatchObject({ state: "admitted", prompt_id: prompt.id, refs: ["ses_w1:u1", "ses_w2:r1", expect.any(String)], oversize: [] })
+  expect(batch).toMatchObject({ state: "admitted", prompt_id: prompt.id, refs: ["ses_w1:u1", "ses_w2:r1", expect.any(String), "ses_w1:p1"], oversize: [] })
   expect(batch.frame).toContain('"carry"')
-  expect(w.digest.inbox.status("ses_ctl")).toMatchObject({ offered: 3, pending: 1, passive_pending: 1, actionable_pending: 0 })
+  expect(w.digest.inbox.status("ses_ctl")).toMatchObject({ offered: 4, pending: 0, passive_pending: 0, actionable_pending: 0 })
   // The consumed carry restarts the interval; nothing is delivered again by ticks, native evidence or a resend.
   expect(w.registry.settings.get("ses_ctl")!.last).toBe(w.now())
   expect(w.now()).toBeGreaterThan(last)

@@ -215,6 +215,29 @@ describe("recall_get", () => {
     context: async ({ sessionID }: { sessionID: string }) => messages[sessionID] ?? [],
   })
 
+  test("repeated truncated windows restart both cursors and keep whole rows in chronological order", async () => {
+    const db = await openIndex(scratchIndex())
+    // Five 49-character lines and four newlines fit exactly.
+    const rows = Array.from({ length: 11 }, (_, i) => (i === 5 ? "centre " : `row${i} `).padEnd(42, "x"))
+    const source = api({ ses_repeat: sessionInfo("ses_repeat") }, { ses_repeat: rows.map((text) => user(text)) })
+    const lines = rows.map((text) => `[user] ${text}`)
+    for (const query of ["centre", undefined, "centre", "missing"]) {
+      const result = JSON.parse(await recallGet(db, source, { session_id: "ses_repeat", max_chars: 249, query }))
+      expect(result.transcript).toBe((query === "centre" ? lines.slice(3, 8) : lines.slice(-5)).join("\n"))
+      expect(result.transcript_truncated).toBe(true)
+    }
+    const full = JSON.parse(await recallGet(db, source, { session_id: "ses_repeat", query: "centre" }))
+    expect(full.transcript).toBe(lines.join("\n"))
+    expect(full.transcript_truncated).toBe(false)
+  })
+
+  test("the ellipsis counts towards the character budget for a long tail", async () => {
+    const source = api({ ses_tail: sessionInfo("ses_tail") }, { ses_tail: [user("x".repeat(300) + "end")] })
+    const result = JSON.parse(await recallGet(await openIndex(scratchIndex()), source, { session_id: "ses_tail", max_chars: 200 }))
+    expect(result.transcript).toBe("…" + "x".repeat(196) + "end")
+    expect(result.transcript_truncated).toBe(true)
+  })
+
   test("tail, query window, pre-compaction text and fallback", async () => {
     const db = await openIndex(scratchIndex())
     const early = Array.from({ length: 40 }, (_, i) => user(`early ${i} ${"pad ".repeat(40)}`))
